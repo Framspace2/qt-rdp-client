@@ -2,7 +2,7 @@
 """
 RDP Quick Launcher — Qt GUI to launch RDP connections with FreeRDP 3.
 
-Select a .rdp file, enter username and password, and xfreerdp starts.
+Select a .rdp file, enter username and password, and sdl-freerdp3 starts.
 
 Dependencies (Arch / CachyOS):
     sudo pacman -S pyside6 freerdp
@@ -81,16 +81,13 @@ LOG_HINTS = {
 
 
 def find_freerdp() -> str | None:
-    """Find xfreerdp 3: /args-from is needed to keep the password out of `ps`."""
-    for binary in ("xfreerdp3", "xfreerdp"):
-        path = shutil.which(binary)
-        if not path:
-            continue
-        out = subprocess.run([path, "--version"], capture_output=True, text=True).stdout
-        match = re.search(r"version (\d+)", out)
-        if match and int(match[1]) >= 3:
-            return path
-    return None
+    """Find sdl-freerdp3: /args-from is needed to keep the password out of `ps`."""
+    path = shutil.which("sdl-freerdp3")
+    if not path:
+        return None
+    out = subprocess.run([path, "--version"], capture_output=True, text=True)
+    match = re.search(r"version (\d+)", out.stdout + out.stderr)
+    return path if match and int(match[1]) >= 3 else None
 
 
 def read_rdp_lines(path: Path) -> list[str]:
@@ -145,8 +142,8 @@ class RdpLauncher(QDialog):
         self._restore_state(initial_file)
 
         if not self.freerdp:
-            self._log("WARNING: FreeRDP 3 (xfreerdp3) not found in PATH.\n"
-                      "Install with:  sudo pacman -S freerdp")
+            self._log("WARNING: sdl-freerdp3 (FreeRDP 3) not found in PATH.\n"
+                      "Install the pacman package freerdp:  sudo pacman -S freerdp")
             self.connect_btn.setEnabled(False)
 
     # ------------------------------------------------------------------ UI
@@ -186,10 +183,9 @@ class RdpLauncher(QDialog):
         self.clipboard_chk = QCheckBox("Share clipboard")
         self.drives_chk = QCheckBox("Share drives and mounted media")
         self.media_chk = QCheckBox("Share microphone and webcam")
-        self.floatbar_chk = QCheckBox("Floating bar visible, not pinned")
         self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
         for chk in (self.fullscreen_chk, self.clipboard_chk, self.drives_chk,
-                    self.media_chk, self.floatbar_chk, self.cert_chk):
+                    self.media_chk, self.cert_chk):
             opts_layout.addWidget(chk)
 
         scale_layout = QHBoxLayout()
@@ -230,7 +226,7 @@ class RdpLauncher(QDialog):
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(120)
-        self.log_view.setPlaceholderText("xfreerdp output…")
+        self.log_view.setPlaceholderText("FreeRDP output…")
         layout.addWidget(self.log_view)
 
     # ------------------------------------------------------------- State
@@ -239,7 +235,6 @@ class RdpLauncher(QDialog):
         self.user_edit.setText(s.value("last_user", ""))
         self.domain_edit.setText(s.value("last_domain", ""))
         self.scale_spin.setValue(s.value("scale", 120, type=int))
-        self.floatbar_chk.setChecked(s.value("floatbar", True, type=bool))
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
         self.extra_edit.setText(s.value("extra_args", ""))
@@ -319,8 +314,6 @@ class RdpLauncher(QDialog):
             # target server rejects: the Windows login screen appears
             "-multitransport",
         ]
-        if self.floatbar_chk.isChecked():
-            args.append("/floatbar:sticky:off,default:visible")
         if self.scale_spin.value() != 100:
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
         return args + shlex.split(self.extra_edit.text())
@@ -351,7 +344,6 @@ class RdpLauncher(QDialog):
         s.setValue("last_user", self.user_edit.text().strip())
         s.setValue("last_domain", self.domain_edit.text().strip())
         s.setValue("scale", self.scale_spin.value())
-        s.setValue("floatbar", self.floatbar_chk.isChecked())
         s.setValue("clipboard", self.clipboard_chk.isChecked())
         s.setValue("cert_ignore", self.cert_chk.isChecked())
         s.setValue("share_drives", self.drives_chk.isChecked())
