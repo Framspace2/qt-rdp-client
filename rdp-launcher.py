@@ -86,14 +86,16 @@ LOG_HINTS = {
         "(weak channel): this can only be fixed on the server side.",
     "No certificate stored, automatically accepting":
         "first connection to this server: certificate stored. The "
-        "\"HOST IDENTIFICATION\" warnings above are expected this time only.",
+        "\"HOST IDENTIFICATION\" warnings in the log are expected this time only.",
     "[CommandLineParseArgumentsA]: Failed at index":
         "FreeRDP could not parse an argument: check \"Extra arguments\".",
-    # Logged before the last attempt; running out of retries is only logged at DEBUG level
-    f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECONNECT_MAX_RETRIES})":
-        f"automatic reconnection reached its limit of {RECONNECT_MAX_RETRIES} attempts: "
-        "check network and VPN, then connect again.",
 }
+# Logged before each reconnect attempt; running out of retries is only logged at DEBUG level, so
+# the retry-cap hint applies only when the last such line of the attempt is the last retry
+RECONNECT_MARKER = "Attempting reconnect ("
+RETRY_CAP_MARKER = f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECONNECT_MAX_RETRIES})"
+RETRY_CAP_HINT = (f"automatic reconnection used its last of {RECONNECT_MAX_RETRIES} attempts: "
+                  "check network and VPN, then connect again.")
 
 
 def find_freerdp() -> str | None:
@@ -142,12 +144,62 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
     return overrides
 
 
+def log_hint_markers(text: str) -> list[str]:
+    """LOG_HINTS markers found in text: the one matcher for log-pane notes and failure messages."""
+    return [marker for marker in LOG_HINTS if marker in text]
+
+
+class AttemptDigest:
+    """Bounded digest of one attempt's output, built from complete lines across reads.
+
+    Keeps the first line of each log-hint marker, the last [ERROR] line, and the last
+    reconnect line; a partial trailing line waits in a carry buffer for the next read.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.carry = ""
+        self.hint_lines: dict[str, str] = {}
+        self.last_error = ""
+        self.last_reconnect = ""
+
+    def feed(self, chunk: str) -> list[str]:
+        """Add a read of output; returns the log-hint markers seen for the first time."""
+        *lines, self.carry = (self.carry + chunk).split("\n")
+        return [marker for line in lines for marker in self._take(line)]
+
+    def finish(self) -> list[str]:
+        """Take the partial trailing line as complete (the process ended); returns new markers."""
+        line, self.carry = self.carry, ""
+        return self._take(line) if line else []
+
+    def _take(self, line: str) -> list[str]:
+        line = line.strip()
+        new = [marker for marker in log_hint_markers(line) if marker not in self.hint_lines]
+        self.hint_lines |= dict.fromkeys(new, line)
+        if "[ERROR]" in line:
+            self.last_error = line
+        if RECONNECT_MARKER in line:
+            self.last_reconnect = line
+        return new
+
+    def text(self) -> str:
+        return "\n".join(line for line in (*self.hint_lines.values(), self.last_error, self.last_reconnect)
+                         if line)
+
+
 def failure_message(exit_code: int, crashed: bool, output: str) -> str | None:
     """Inline message for a finished attempt (exit code or signal, its output); None if it did not fail."""
     if not crashed and exit_code in CLEAN_EXITS:
         return None
     hints = [EXIT_HINTS[exit_code]] if not crashed and exit_code in EXIT_HINTS else []
-    hints += [hint[0].upper() + hint[1:] for marker, hint in LOG_HINTS.items() if marker in output]
+    hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)]
+    reconnects = [line for line in output.splitlines() if RECONNECT_MARKER in line]
+    if reconnects and RETRY_CAP_MARKER in reconnects[-1]:
+        hints.append(RETRY_CAP_HINT)
+    hints = [hint[0].upper() + hint[1:] for hint in hints]
     if hints:
         return "\n".join(hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
@@ -155,8 +207,8 @@ def failure_message(exit_code: int, crashed: bool, output: str) -> str | None:
     return "\n".join([f"{what}: see the log", *errors[-1:]])
 
 
-def credentials_rejected(exit_code: int) -> bool:
-    """True when the server rejected the password or reports it expired (exit code of a normal exit)."""
+def password_unusable(exit_code: int) -> bool:
+    """True when the password cannot be used: rejected by the server or expired (exit code of a normal exit)."""
     return exit_code in CREDENTIALS_REJECTED + PASSWORD_EXPIRED
 
 
@@ -181,8 +233,7 @@ class RdpLauncher(QDialog):
         self.settings = QSettings(APP_NAME, APP_NAME)
         self.params: dict[str, str] = {}
         self.session_rdp: Path | None = None
-        self.shown_hints: set[str] = set()
-        self.attempt_output: list[str] = []
+        self.digest = AttemptDigest()
         self.freerdp = find_freerdp()
 
         self.process = QProcess(self)
@@ -410,8 +461,7 @@ class RdpLauncher(QDialog):
         s.setValue("share_media", self.media_chk.isChecked())
         s.setValue("extra_args", self.extra_edit.text())
 
-        self.shown_hints.clear()
-        self.attempt_output.clear()
+        self.digest.reset()
         self.failure_box.hide()
         self._log(f"Starting {Path(self.freerdp).name} → {self.host_label.text()} …")
         self._log("  args: " + " ".join(
@@ -433,17 +483,18 @@ class RdpLauncher(QDialog):
 
     def _read_output(self):
         raw = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
-        self.attempt_output.append(raw)
+        new_markers = self.digest.feed(raw)
         text = raw.strip()
-        if not text:
-            return
-        self._log(text)
-        for marker, hint in LOG_HINTS.items():
-            if marker in text and marker not in self.shown_hints:
-                self.shown_hints.add(marker)
-                self._log(f"NOTE: {hint}")
+        if text:
+            self._log(text)
+        self._log_notes(new_markers)
+
+    def _log_notes(self, markers: list[str]):
+        for marker in markers:
+            self._log(f"NOTE: {LOG_HINTS[marker]}")
 
     def _process_finished(self, exit_code: int, status):
+        self._log_notes(self.digest.finish())
         crashed = status != QProcess.ExitStatus.NormalExit
         if not crashed:
             self._log(f"Session ended (code {exit_code}).")
@@ -451,7 +502,7 @@ class RdpLauncher(QDialog):
                 self._log(f"NOTE: {hint}")
         else:
             self._log(f"FreeRDP terminated by signal {exit_code}.")
-        if message := failure_message(exit_code, crashed, "".join(self.attempt_output)):
+        if message := failure_message(exit_code, crashed, self.digest.text()):
             self.failure_label.setText(message)
             self.failure_box.show()
             self.showNormal()
