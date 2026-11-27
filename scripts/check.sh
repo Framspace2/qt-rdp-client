@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+#
+# Repository checks: syntax of every Python and shell script in the repo.
+# Run before finishing a change; the pre-commit hook runs it too.
+#
+# Usage: scripts/check.sh   (from anywhere inside the repository)
+
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+mapfile -t py_files < <(git ls-files --cached --others --exclude-standard '*.py')
+mapfile -t sh_files < <(git ls-files --cached --others --exclude-standard '*.sh' 'scripts/git-hooks/*')
+
+status=0
+
+# compile() instead of py_compile: same syntax check, no __pycache__ left behind
+if [[ ${#py_files[@]} -gt 0 ]]; then
+    python3 -c '
+import sys
+failed = False
+for name in sys.argv[1:]:
+    try:
+        with open(name, encoding="utf-8") as f:
+            compile(f.read(), name, "exec")
+    except SyntaxError as exc:
+        print(f"✗ {exc.filename}:{exc.lineno}: {exc.msg}", file=sys.stderr)
+        failed = True
+sys.exit(failed)
+' "${py_files[@]}" || status=1
+fi
+
+for f in "${sh_files[@]}"; do
+    bash -n "$f" || { echo "✗ $f: shell syntax error" >&2; status=1; }
+done
+
+[[ $status -eq 0 ]] && echo "✓ checks passed (${#py_files[@]} Python, ${#sh_files[@]} shell)"
+exit $status

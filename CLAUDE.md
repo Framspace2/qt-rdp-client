@@ -1,0 +1,32 @@
+# qt-rdp-client — Agent & Human Shipyard
+
+Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plus a diagnostic CLI (`rdp-diag.py`) and a per-user installer (`install.sh`) for KDE Plasma on Arch/CachyOS.
+
+## Project conventions
+- English everywhere: code, comments, docstrings, UI strings, log messages, docs. (Why: one language keeps the glossary, tickets, and code naming aligned.)
+- Each tool is a single self-contained script using only the Python standard library plus Qt; no packaging, no third-party pip dependencies. (Why: `install.sh` copies the script to `~/.local/bin` and runs it with the system `/usr/bin/python3`; any dependency must be installable with `pacman`.)
+- Qt code must run unchanged on both PySide6 and PyQt6: use fully qualified enums (`QProcess.ProcessState.NotRunning`, `QLineEdit.EchoMode.Password`) and only APIs both bindings share. (Why: the import block falls back from PySide6 to PyQt6; a binding-specific call breaks half the installs.)
+- No test suite or linter exists yet. Minimum check before finishing a change: `scripts/check.sh` exits 0. (Why: it is the same gate the pre-commit hook enforces, so a change that passes it will commit.)
+
+## Architecture principles
+- The password never appears on a command line. Pass FreeRDP arguments through the `FREERDP_ARGS` environment variable with `/args-from:env:FREERDP_ARGS`, and mask `/p:` in anything logged. (Why: argv is world-readable via `ps`; this is also why FreeRDP ≥ 3 is required.)
+- Never modify the source .rdp; apply GUI choices as session overrides in a session .rdp (0600, in `$XDG_RUNTIME_DIR`) and delete it in `_cleanup`. (Why: the source file belongs to the user and may be re-downloaded from the RDS feed; the session file may hold redirection choices that must not persist.)
+- Keep `-multitransport` in the FreeRDP arguments. (Why: with multitransport the RDS broker sends RDSTLS credentials that the target server rejects, and the user lands on the Windows login screen.)
+- Keep `authentication level` overridden to `i:2`. (Why: value 0 makes FreeRDP skip server certificate verification entirely.)
+- Launch FreeRDP with `KRB5_CONFIG=/dev/null`, `KRB5CCNAME` unset, and stdin closed. (Why: Kerberos fails anyway because the realm would be the NetBIOS name, so this makes the NTLM fallback immediate; closed stdin makes any FreeRDP prompt fail fast instead of hanging the GUI.)
+- New failure explanations go into `EXIT_HINTS` / `LOG_HINTS` as hints. Hints explain failures and leave connection behavior unchanged. (Why: users can then act on a failure without reading the raw FreeRDP log.)
+
+## Shared background
+- Glossary: GLOSSARY.md
+- Decision records: docs/adr/ — one file per load-bearing decision, numbered `NNNN-<slug>.md`; add the next number when a decision settles. Start with docs/adr/0001-adopt-shipyard-harness.md for why the harness, the hooks, and English-only exist.
+
+## Tools and guardrails
+- `scripts/check.sh` — repository checks: Python and shell syntax of every tracked or new script. Extend it when a real linter or test suite arrives, so the commit gate picks it up.
+- `scripts/git-hooks/pre-commit` — runs `scripts/check.sh` on every commit. Each clone enables it once with `git config core.hooksPath scripts/git-hooks`; `git commit --no-verify` bypasses it deliberately.
+- `scripts/confirm-destructive-git.py` — Claude Code `PreToolUse` hook registered in `.claude/settings.json`: `git push` (including force), `git reset --hard`, `git clean`, and `git branch -d/-D` require explicit human approval. (Why: these lose work or publish history and cannot be undone by the agent.) To disable it, remove the entry from `.claude/settings.json`.
+
+## Agent guide
+- Delivery follows the canonical workflow plan → execute → review → verify; `/oh-my-claudecode:launch` is an optional governed delivery pipeline (opt-in, invoke explicitly)
+- On term conflicts GLOSSARY.md wins; new terms are recorded the moment they settle
+- When a deferred surface first appears (standards, decision records, business knowledge, project skills, the design system), it gets an index section here at the moment it is created — never before
+- Issue tracker: GitHub `Framspace2/qt-rdp-client` (issues, comments, labels)
