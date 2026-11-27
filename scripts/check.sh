@@ -33,8 +33,13 @@ for f in "${sh_files[@]}"; do
     bash -n "$f" || { echo "✗ $f: shell syntax error" >&2; status=1; }
 done
 
-# Headless and isolated: no display, no real QSettings or runtime dir (tests use temp dirs)
+# Headless and isolated: XDG_CONFIG_HOME and XDG_RUNTIME_DIR point at a temp dir removed on exit,
+# so no test can touch the real QSettings or the real runtime dir
 if [[ -d tests ]]; then
+    xdg_tmp="$(mktemp -d)"
+    trap 'rm -rf "$xdg_tmp"' EXIT
+    export XDG_CONFIG_HOME="$xdg_tmp/config" XDG_RUNTIME_DIR="$xdg_tmp/runtime"
+    mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
     QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q \
         || { echo "✗ unit tests failed" >&2; status=1; }
 fi
