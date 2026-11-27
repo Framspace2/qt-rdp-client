@@ -6,7 +6,7 @@ Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plu
 - English everywhere: code, comments, docstrings, UI strings, log messages, docs. (Why: one language keeps the glossary, tickets, and code naming aligned.)
 - Each tool is a single self-contained script using only the Python standard library plus Qt; no packaging, no third-party pip dependencies. (Why: `install.sh` copies the script to `~/.local/bin` and runs it with the system `/usr/bin/python3`; any dependency must be installable with `pacman`.)
 - Qt code must run unchanged on both PySide6 and PyQt6: use fully qualified enums (`QProcess.ProcessState.NotRunning`, `QLineEdit.EchoMode.Password`) and only APIs both bindings share. (Why: the import block falls back from PySide6 to PyQt6; a binding-specific call breaks half the installs.)
-- No test suite or linter exists yet. Minimum check before finishing a change: `scripts/check.sh` exits 0. (Why: it is the same gate the pre-commit hook enforces, so a change that passes it will commit.)
+- A stdlib `unittest` suite lives in `tests/` (no linter yet); `scripts/check.sh` runs it. Minimum check before finishing a change: `scripts/check.sh` exits 0. (Why: it is the same gate the pre-commit hook enforces, so a change that passes it will commit.)
 
 ## Architecture principles
 - The password never appears on a command line. Pass FreeRDP arguments through the `FREERDP_ARGS` environment variable with `/args-from:env:FREERDP_ARGS`, and mask `/p:` in anything logged. (Why: argv is world-readable via `ps`; this is also why FreeRDP ≥ 3 is required.)
