@@ -38,7 +38,3 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Boundary: belongs to an account, not to a host or a source .rdp; it is written only after the server accepts it and deleted when the server rejects it.
 - Avoid: "cached credentials" (suggests FreeRDP or Windows caching).
 - Resolved ambiguity: `user@domain.tld` is an account with an empty domain, not the same account as `DOMAIN\user`.
-
-## Negotiation probe
-- Definition: in `rdp-diag.py`, a raw X.224 Connection Request sent without credentials to learn which security protocols a host accepts.
-- Boundary: performs no login; it is safe to run against production hosts.

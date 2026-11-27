@@ -1,6 +1,6 @@
 # qt-rdp-client — Agent & Human Shipyard
 
-Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plus a diagnostic CLI (`rdp-diag.py`) and a per-user installer (`install.sh`) for KDE Plasma on Arch/CachyOS.
+Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plus a per-user installer (`install.sh`) for KDE Plasma on Arch/CachyOS.
 
 ## Project conventions
 - English everywhere: code, comments, docstrings, UI strings, log messages, docs. (Why: one language keeps the glossary, tickets, and code naming aligned.)
