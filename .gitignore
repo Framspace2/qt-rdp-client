@@ -1,0 +1,6 @@
+# OMC runtime state (sessions, notepad, project memory); project skills are committed
+.omc/*
+!.omc/skills/
+
+# Python bytecode
+__pycache__/

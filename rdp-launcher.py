@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-RDP Quick Launcher — GUI Qt per lanciare connessioni RDP con FreeRDP 3.
+RDP Quick Launcher — Qt GUI to launch RDP connections with FreeRDP 3.
 
-Seleziona un file .rdp, chiede utente e password e avvia xfreerdp.
+Select a .rdp file, enter username and password, and xfreerdp starts.
 
-Dipendenze (Arch / CachyOS):
+Dependencies (Arch / CachyOS):
     sudo pacman -S pyside6 freerdp
-(oppure python-pyqt6 al posto di pyside6)
+(or python-pyqt6 instead of pyside6)
 
-Uso:
+Usage:
     python3 rdp-launcher.py [file.rdp]
 """
 
@@ -39,49 +39,49 @@ except ImportError:
             QPushButton, QSpinBox, QVBoxLayout,
         )
     except ImportError:
-        sys.exit("Errore: serve PySide6 o PyQt6.\nInstalla con:  sudo pacman -S pyside6")
+        sys.exit("Error: PySide6 or PyQt6 is required.\nInstall with:  sudo pacman -S pyside6")
 
 
 APP_NAME = "rdp-launcher"
 
-# Codici di uscita di xfreerdp (client/X11/xfreerdp.h) che meritano una spiegazione
-_ARGS = "Argomenti non validi oppure problema di licenze sul server: vedi il log."
-_NET = "Server non raggiungibile: controlla rete, VPN e nome host."
-_CRED = ("Credenziali rifiutate: controlla utente, dominio e password. "
-         "Non insistere, l'account può bloccarsi.")
-_DENIED = "Account disabilitato, scaduto o non autorizzato: contatta l'IT."
-_EXPIRED = "Password scaduta o da cambiare: cambiala da un PC Windows o chiedi all'IT."
+# xfreerdp exit codes (client/X11/xfreerdp.h) that deserve an explanation
+_ARGS = "Invalid arguments or a licensing problem on the server: see the log."
+_NET = "Server unreachable: check network, VPN, and host name."
+_CRED = ("Credentials rejected: check username, domain, and password. "
+         "Do not keep retrying, the account may get locked.")
+_DENIED = "Account disabled, expired, or not authorized: contact IT."
+_EXPIRED = "Password expired or must be changed: change it from a Windows PC or ask IT."
 EXIT_HINTS = {
     **dict.fromkeys((*range(16, 27), 128), _ARGS),
     **dict.fromkeys((131, 139, 140, 141), _NET),
     **dict.fromkeys((132, 134, 154, 159), _CRED),
     **dict.fromkeys((148, 149, 152), _EXPIRED),
     **dict.fromkeys((151, 155, 156, 157, 158), _DENIED),
-    133: "Il server ha rifiutato i protocolli di sicurezza proposti.",
-    135: "Account bloccato: contatta l'IT.",
-    143: "Handshake TLS fallito o certificato del server cambiato. Se il cambio è "
-         "previsto, elimina il suo file in ~/.config/freerdp/server/ e riconnetti.",
-    147: "Connessione interrotta durante l'avvio: rete instabile o TLS incompatibile.",
+    133: "The server rejected the proposed security protocols.",
+    135: "Account locked: contact IT.",
+    143: "TLS handshake failed or the server certificate changed. If the change is "
+         "expected, delete its file in ~/.config/freerdp/server/ and reconnect.",
+    147: "Connection dropped during startup: unstable network or incompatible TLS.",
 }
 
-# Frammenti dell'output di xfreerdp -> nota per l'utente
+# Fragments of xfreerdp output -> note for the user
 LOG_HINTS = {
     "LB_PASSWORD_IS_PK_ENCRYPTED":
-        "il broker ha inviato credenziali RDSTLS, l'accesso automatico fallirà "
-        "(controlla che -multitransport non sia stato rimosso).",
+        "the broker sent RDSTLS credentials, automatic login will fail "
+        "(check that -multitransport has not been removed).",
     "SSL_NOT_ALLOWED_BY_SERVER":
-        "il server di destinazione accetta solo la sicurezza RDP standard "
-        "(canale debole): si corregge solo lato server.",
+        "the target server only accepts standard RDP security "
+        "(weak channel): this can only be fixed on the server side.",
     "No certificate stored, automatically accepting":
-        "primo collegamento a questo server: certificato memorizzato. Gli avvisi "
-        "«HOST IDENTIFICATION» qui sopra sono attesi solo questa volta.",
+        "first connection to this server: certificate stored. The "
+        "\"HOST IDENTIFICATION\" warnings above are expected this time only.",
     "Unexpected keyword":
-        "FreeRDP non riconosce un argomento: controlla «Argomenti extra».",
+        "FreeRDP does not recognize an argument: check \"Extra arguments\".",
 }
 
 
 def find_freerdp() -> str | None:
-    """Trova xfreerdp 3: serve /args-from per non esporre la password in `ps`."""
+    """Find xfreerdp 3: /args-from is needed to keep the password out of `ps`."""
     for binary in ("xfreerdp3", "xfreerdp"):
         path = shutil.which(binary)
         if not path:
@@ -94,7 +94,7 @@ def find_freerdp() -> str | None:
 
 
 def read_rdp_lines(path: Path) -> list[str]:
-    """Righe non vuote di un .rdp: UTF-16 se c'è il BOM (mstsc), altrimenti UTF-8."""
+    """Non-empty lines of a .rdp file: UTF-16 if there is a BOM (mstsc), UTF-8 otherwise."""
     raw = path.read_bytes()
     encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
     text = raw.decode(encoding, errors="replace")
@@ -106,13 +106,13 @@ def rdp_key(line: str) -> str:
 
 
 def parse_rdp_file(path: Path) -> dict[str, str]:
-    """Chiavi del .rdp come dizionario (formato riga: chiave:tipo:valore)."""
+    """Keys of the .rdp file as a dictionary (line format: key:type:value)."""
     return {rdp_key(line): line.split(":", 2)[2].strip()
             for line in read_rdp_lines(path) if line.count(":") >= 2}
 
 
 def write_session_rdp(source: Path, overrides: dict[str, str]) -> Path:
-    """Copia privata del .rdp con le chiavi decise dalla GUI (0600, in XDG_RUNTIME_DIR)."""
+    """Private copy of the .rdp with the keys chosen in the GUI (0600, in XDG_RUNTIME_DIR)."""
     lines = [line for line in read_rdp_lines(source) if rdp_key(line) not in overrides]
     lines += [f"{key}:{value}" for key, value in overrides.items()]
     fd, name = tempfile.mkstemp(prefix="rdp-launcher-", suffix=".rdp",
@@ -145,49 +145,49 @@ class RdpLauncher(QDialog):
         self._restore_state(initial_file)
 
         if not self.freerdp:
-            self._log("ATTENZIONE: FreeRDP 3 (xfreerdp3) non trovato nel PATH.\n"
-                      "Installa con:  sudo pacman -S freerdp")
+            self._log("WARNING: FreeRDP 3 (xfreerdp3) not found in PATH.\n"
+                      "Install with:  sudo pacman -S freerdp")
             self.connect_btn.setEnabled(False)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):
         layout = QVBoxLayout(self)
 
-        file_box = QGroupBox("File .rdp")
+        file_box = QGroupBox(".rdp file")
         file_layout = QHBoxLayout(file_box)
         self.file_edit = QLineEdit()
-        self.file_edit.setPlaceholderText("Seleziona un file .rdp…")
+        self.file_edit.setPlaceholderText("Select a .rdp file…")
         self.file_edit.setReadOnly(True)
-        browse_btn = QPushButton("Sfoglia…")
+        browse_btn = QPushButton("Browse…")
         browse_btn.clicked.connect(self._browse_file)
         file_layout.addWidget(self.file_edit, 1)
         file_layout.addWidget(browse_btn)
         layout.addWidget(file_box)
 
-        cred_box = QGroupBox("Credenziali")
+        cred_box = QGroupBox("Credentials")
         cred_layout = QFormLayout(cred_box)
         self.host_label = QLabel("—")
         self.host_label.setStyleSheet("font-weight: bold;")
         self.user_edit = QLineEdit()
-        self.user_edit.setPlaceholderText("nome.utente  (oppure utente@dominio.it)")
+        self.user_edit.setPlaceholderText("first.last  (or user@domain.com)")
         self.pass_edit = QLineEdit()
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.domain_edit = QLineEdit()
-        self.domain_edit.setPlaceholderText("es. GRAPHIMECCGROUP")
+        self.domain_edit.setPlaceholderText("e.g. GRAPHIMECCGROUP")
         cred_layout.addRow("Server:", self.host_label)
-        cred_layout.addRow("Utente:", self.user_edit)
+        cred_layout.addRow("Username:", self.user_edit)
         cred_layout.addRow("Password:", self.pass_edit)
-        cred_layout.addRow("Dominio:", self.domain_edit)
+        cred_layout.addRow("Domain:", self.domain_edit)
         layout.addWidget(cred_box)
 
-        opts_box = QGroupBox("Opzioni")
+        opts_box = QGroupBox("Options")
         opts_layout = QVBoxLayout(opts_box)
-        self.fullscreen_chk = QCheckBox("Schermo intero")
-        self.clipboard_chk = QCheckBox("Condividi appunti")
-        self.drives_chk = QCheckBox("Condividi dischi e supporti montati")
-        self.media_chk = QCheckBox("Condividi microfono e webcam")
-        self.floatbar_chk = QCheckBox("Barra flottante visibile, non fissa")
-        self.cert_chk = QCheckBox("Ignora il certificato del server (sconsigliato)")
+        self.fullscreen_chk = QCheckBox("Full screen")
+        self.clipboard_chk = QCheckBox("Share clipboard")
+        self.drives_chk = QCheckBox("Share drives and mounted media")
+        self.media_chk = QCheckBox("Share microphone and webcam")
+        self.floatbar_chk = QCheckBox("Floating bar visible, not pinned")
+        self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
         for chk in (self.fullscreen_chk, self.clipboard_chk, self.drives_chk,
                     self.media_chk, self.floatbar_chk, self.cert_chk):
             opts_layout.addWidget(chk)
@@ -197,29 +197,29 @@ class RdpLauncher(QDialog):
         self.scale_spin.setRange(100, 500)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
-        scale_layout.addWidget(QLabel("Scala desktop:"))
+        scale_layout.addWidget(QLabel("Desktop scale:"))
         scale_layout.addWidget(self.scale_spin)
         scale_layout.addStretch(1)
         opts_layout.addLayout(scale_layout)
 
         extra_layout = QHBoxLayout()
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("es. /gfx /kbd:layout:0x410")
-        extra_layout.addWidget(QLabel("Argomenti extra:"))
+        self.extra_edit.setPlaceholderText("e.g. /gfx /kbd:layout:0x410")
+        extra_layout.addWidget(QLabel("Extra arguments:"))
         extra_layout.addWidget(self.extra_edit, 1)
         opts_layout.addLayout(extra_layout)
         layout.addWidget(opts_box)
 
         btn_layout = QHBoxLayout()
-        # Invio attiva il pulsante predefinito: a sessione attiva è disabilitato
-        self.connect_btn = QPushButton("Connetti")
+        # Enter triggers the default button: it is disabled while a session is running
+        self.connect_btn = QPushButton("Connect")
         self.connect_btn.setDefault(True)
         self.connect_btn.clicked.connect(self._connect)
-        self.disconnect_btn = QPushButton("Disconnetti")
+        self.disconnect_btn = QPushButton("Disconnect")
         self.disconnect_btn.setAutoDefault(False)
         self.disconnect_btn.setEnabled(False)
         self.disconnect_btn.clicked.connect(lambda: self.process.terminate())
-        quit_btn = QPushButton("Chiudi")
+        quit_btn = QPushButton("Close")
         quit_btn.clicked.connect(self.close)
         btn_layout.addWidget(self.disconnect_btn)
         btn_layout.addStretch(1)
@@ -230,10 +230,10 @@ class RdpLauncher(QDialog):
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(120)
-        self.log_view.setPlaceholderText("Output di xfreerdp…")
+        self.log_view.setPlaceholderText("xfreerdp output…")
         layout.addWidget(self.log_view)
 
-    # ------------------------------------------------------------- Stato
+    # ------------------------------------------------------------- State
     def _restore_state(self, initial_file: str | None):
         s = self.settings
         self.user_edit.setText(s.value("last_user", ""))
@@ -250,7 +250,7 @@ class RdpLauncher(QDialog):
     def _browse_file(self):
         start_dir = str(Path(self.file_edit.text()).parent) if self.file_edit.text() else ""
         path, _ = QFileDialog.getOpenFileName(
-            self, "Seleziona file RDP", start_dir, "File RDP (*.rdp);;Tutti i file (*)")
+            self, "Select RDP file", start_dir, "RDP files (*.rdp);;All files (*)")
         if path:
             self._load_rdp_file(Path(path))
 
@@ -264,13 +264,13 @@ class RdpLauncher(QDialog):
             self.user_edit.setText(p["username"])
         if p.get("domain") and not self.domain_edit.text():
             self.domain_edit.setText(p["domain"])
-        # Da un FQDN propone il dominio (GM-CB01.GRAPHIMECCGROUP.IT -> GRAPHIMECCGROUP)
+        # Suggest the domain from an FQDN (GM-CB01.GRAPHIMECCGROUP.IT -> GRAPHIMECCGROUP)
         name = host.partition(":")[0]
         if (not self.domain_edit.text() and name.count(".") >= 2
                 and not name.replace(".", "").isdigit()):
             self.domain_edit.setText(name.split(".")[1].upper())
 
-        # Stato iniziale dal file; per dischi e microfono vale l'ultima scelta salvata
+        # Initial state from the file; for drives and microphone the last saved choice wins
         s = self.settings
         self.fullscreen_chk.setChecked(p.get("screen mode id") == "2")
         self.drives_chk.setChecked(s.value(
@@ -280,10 +280,10 @@ class RdpLauncher(QDialog):
             "share_media",
             p.get("audiocapturemode") == "1" or bool(p.get("camerastoredirect")), type=bool))
 
-        self._log(f"Caricato: {path.name}  →  {host}")
+        self._log(f"Loaded: {path.name}  →  {host}")
         (self.pass_edit if self.user_edit.text() else self.user_edit).setFocus()
 
-    # --------------------------------------------------------- Connessione
+    # --------------------------------------------------------- Connection
     def _running(self) -> bool:
         return self.process.state() != QProcess.ProcessState.NotRunning
 
@@ -292,9 +292,9 @@ class RdpLauncher(QDialog):
         self.disconnect_btn.setEnabled(running)
 
     def _session_overrides(self) -> dict[str, str]:
-        """Chiavi del .rdp che la GUI impone, qualunque cosa dica il file."""
+        """Keys of the .rdp that the GUI imposes, whatever the file says."""
         overrides = {
-            # Con il valore 0 FreeRDP salta del tutto la verifica del certificato
+            # With value 0 FreeRDP skips certificate verification entirely
             "authentication level": "i:2",
             "screen mode id": f"i:{2 if self.fullscreen_chk.isChecked() else 1}",
             "redirectclipboard": f"i:{int(self.clipboard_chk.isChecked())}",
@@ -309,14 +309,14 @@ class RdpLauncher(QDialog):
         user = self.user_edit.text().strip()
         domain = self.domain_edit.text().strip()
         args = [str(rdp), f"/u:{user}"]
-        # DOMINIO\utente e utente@dominio li interpreta FreeRDP da solo
+        # FreeRDP parses DOMAIN\user and user@domain on its own
         if domain and "\\" not in user and "@" not in user:
             args.append(f"/d:{domain}")
         args += [
             f"/p:{self.pass_edit.text()}",
             "/cert:ignore" if self.cert_chk.isChecked() else "/cert:tofu",
-            # Con il multitransport il broker RDS invia credenziali RDSTLS che il
-            # server di destinazione rifiuta: compare il login di Windows
+            # With multitransport the RDS broker sends RDSTLS credentials that the
+            # target server rejects: the Windows login screen appears
             "-multitransport",
         ]
         if self.floatbar_chk.isChecked():
@@ -330,11 +330,11 @@ class RdpLauncher(QDialog):
             return
         rdp_file = Path(self.file_edit.text())
         if not self.file_edit.text() or not rdp_file.is_file():
-            QMessageBox.warning(self, "File mancante", "Seleziona prima un file .rdp valido.")
+            QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
             return
-        for edit, what in ((self.user_edit, "il nome utente"), (self.pass_edit, "la password")):
+        for edit, what in ((self.user_edit, "the username"), (self.pass_edit, "the password")):
             if not edit.text().strip():
-                QMessageBox.warning(self, "Dato mancante", f"Inserisci {what}.")
+                QMessageBox.warning(self, "Missing value", f"Enter {what}.")
                 edit.setFocus()
                 return
 
@@ -342,7 +342,7 @@ class RdpLauncher(QDialog):
             self.session_rdp = write_session_rdp(rdp_file, self._session_overrides())
             args = self._build_args(self.session_rdp)
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "Errore", f"Impossibile preparare la connessione:\n{exc}")
+            QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
             self._cleanup()
             return
 
@@ -359,21 +359,21 @@ class RdpLauncher(QDialog):
         s.setValue("extra_args", self.extra_edit.text())
 
         self.shown_hints.clear()
-        self._log(f"Avvio {Path(self.freerdp).name} → {self.host_label.text()} …")
+        self._log(f"Starting {Path(self.freerdp).name} → {self.host_label.text()} …")
         self._log("  args: " + " ".join(
             "/p:********" if a.startswith("/p:") else a for a in args[1:]))
         self._set_running(True)
 
-        # Argomenti via variabile d'ambiente: non compaiono in `ps`
+        # Arguments via environment variable: they do not show up in `ps`
         env = QProcessEnvironment.systemEnvironment()
         env.insert("FREERDP_ARGS", "\n".join(args))
-        # Kerberos fallisce comunque (il realm sarebbe il nome NetBIOS): senza
-        # configurazione krb5 il ripiego su NTLM è immediato
+        # Kerberos fails anyway (the realm would be the NetBIOS name): without a
+        # krb5 configuration the fallback to NTLM is immediate
         env.insert("KRB5_CONFIG", "/dev/null")
         env.remove("KRB5CCNAME")
         self.process.setProcessEnvironment(env)
         self.process.start(self.freerdp, ["/args-from:env:FREERDP_ARGS"])
-        # stdin chiuso: un eventuale prompt di FreeRDP fallisce subito invece di bloccarsi
+        # stdin closed: any FreeRDP prompt fails immediately instead of hanging
         self.process.closeWriteChannel()
         self.pass_edit.clear()
 
@@ -385,21 +385,21 @@ class RdpLauncher(QDialog):
         for marker, hint in LOG_HINTS.items():
             if marker in text and marker not in self.shown_hints:
                 self.shown_hints.add(marker)
-                self._log(f"NOTA: {hint}")
+                self._log(f"NOTE: {hint}")
 
     def _process_finished(self, exit_code: int, status):
         if status == QProcess.ExitStatus.NormalExit:
-            self._log(f"Sessione terminata (codice {exit_code}).")
+            self._log(f"Session ended (code {exit_code}).")
             if hint := EXIT_HINTS.get(exit_code):
-                self._log(f"NOTA: {hint}")
+                self._log(f"NOTE: {hint}")
                 self.showNormal()
         else:
-            self._log(f"FreeRDP interrotto dal segnale {exit_code}.")
+            self._log(f"FreeRDP terminated by signal {exit_code}.")
         self._cleanup()
 
     def _process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
-            self._log(f"Impossibile avviare {self.freerdp}: {self.process.errorString()}")
+            self._log(f"Unable to start {self.freerdp}: {self.process.errorString()}")
             self._cleanup()
 
     def _cleanup(self):
@@ -409,7 +409,7 @@ class RdpLauncher(QDialog):
         self._set_running(False)
 
     def closeEvent(self, event):
-        # Chiudere la finestra terminerebbe la sessione: la riduce a icona
+        # Closing the window would end the session: minimize it instead
         if self._running():
             event.ignore()
             self.showMinimized()
