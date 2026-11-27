@@ -108,6 +108,24 @@ def parse_rdp_file(path: Path) -> dict[str, str]:
             for line in read_rdp_lines(path) if line.count(":") >= 2}
 
 
+def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bool) -> dict[str, str]:
+    """Keys of the .rdp that the GUI imposes, whatever the file says."""
+    overrides = {
+        # With value 0 FreeRDP skips certificate verification entirely
+        "authentication level": "i:2",
+        # Bounded reconnect (ADR-0003): on, at most 5 attempts (~25 s)
+        "autoreconnection enabled": "i:1",
+        "autoreconnect max retries": "i:5",
+        "screen mode id": f"i:{2 if fullscreen else 1}",
+        "redirectclipboard": f"i:{int(clipboard)}",
+    }
+    if not drives:
+        overrides |= {"redirectdrives": "i:0", "drivestoredirect": "s:"}
+    if not media:
+        overrides |= {"audiocapturemode": "i:0", "camerastoredirect": "s:"}
+    return overrides
+
+
 def write_session_rdp(source: Path, overrides: dict[str, str]) -> Path:
     """Private copy of the .rdp with the keys chosen in the GUI (0600, in XDG_RUNTIME_DIR)."""
     lines = [line for line in read_rdp_lines(source) if rdp_key(line) not in overrides]
@@ -287,21 +305,8 @@ class RdpLauncher(QDialog):
         self.disconnect_btn.setEnabled(running)
 
     def _session_overrides(self) -> dict[str, str]:
-        """Keys of the .rdp that the GUI imposes, whatever the file says."""
-        overrides = {
-            # With value 0 FreeRDP skips certificate verification entirely
-            "authentication level": "i:2",
-            # Bounded reconnect (ADR-0003): on, at most 5 attempts (~25 s)
-            "autoreconnection enabled": "i:1",
-            "autoreconnect max retries": "i:5",
-            "screen mode id": f"i:{2 if self.fullscreen_chk.isChecked() else 1}",
-            "redirectclipboard": f"i:{int(self.clipboard_chk.isChecked())}",
-        }
-        if not self.drives_chk.isChecked():
-            overrides |= {"redirectdrives": "i:0", "drivestoredirect": "s:"}
-        if not self.media_chk.isChecked():
-            overrides |= {"audiocapturemode": "i:0", "camerastoredirect": "s:"}
-        return overrides
+        return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
+                                 self.drives_chk.isChecked(), self.media_chk.isChecked())
 
     def _build_args(self, rdp: Path) -> list[str]:
         user = self.user_edit.text().strip()
