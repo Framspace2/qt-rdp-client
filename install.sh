@@ -25,7 +25,7 @@ fi
 
 missing=()
 [[ -x $PYTHON ]] || missing+=("python")
-command -v xfreerdp3 >/dev/null || command -v xfreerdp >/dev/null || missing+=("freerdp")
+command -v sdl-freerdp3 >/dev/null || missing+=("freerdp")
 $PYTHON -c "import PySide6" 2>/dev/null || $PYTHON -c "import PyQt6" 2>/dev/null || missing+=("pyside6")
 
 if [[ ${#missing[@]} -gt 0 ]]; then
