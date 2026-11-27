@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Repository checks: syntax of every Python and shell script in the repo.
+# Repository checks: syntax of every Python and shell script, then the unittest suite in tests/.
 # Run before finishing a change; the pre-commit hook runs it too.
 #
 # Usage: scripts/check.sh   (from anywhere inside the repository)
@@ -32,6 +32,12 @@ fi
 for f in "${sh_files[@]}"; do
     bash -n "$f" || { echo "✗ $f: shell syntax error" >&2; status=1; }
 done
+
+# Headless and isolated: no display, no real QSettings or runtime dir (tests use temp dirs)
+if [[ -d tests ]]; then
+    QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q \
+        || { echo "✗ unit tests failed" >&2; status=1; }
+fi
 
 [[ $status -eq 0 ]] && echo "✓ checks passed (${#py_files[@]} Python, ${#sh_files[@]} shell)"
 exit $status

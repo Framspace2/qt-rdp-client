@@ -291,6 +291,9 @@ class RdpLauncher(QDialog):
         overrides = {
             # With value 0 FreeRDP skips certificate verification entirely
             "authentication level": "i:2",
+            # Bounded reconnect (ADR-0003): on, at most 5 attempts (~25 s)
+            "autoreconnection enabled": "i:1",
+            "autoreconnect max retries": "i:5",
             "screen mode id": f"i:{2 if self.fullscreen_chk.isChecked() else 1}",
             "redirectclipboard": f"i:{int(self.clipboard_chk.isChecked())}",
         }
