@@ -22,21 +22,21 @@ import tempfile
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings
+    from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
+        QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
         QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-        QPushButton, QSpinBox, QVBoxLayout,
+        QPushButton, QSpinBox, QStyle, QVBoxLayout,
     )
 except ImportError:
     try:
-        from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings
+        from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt
         from PyQt6.QtGui import QIcon
         from PyQt6.QtWidgets import (
-            QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QGroupBox,
+            QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
             QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-            QPushButton, QSpinBox, QVBoxLayout,
+            QPushButton, QSpinBox, QStyle, QVBoxLayout,
         )
     except ImportError:
         sys.exit("Error: PySide6 or PyQt6 is required.\nInstall with:  sudo pacman -S pyside6")
@@ -44,27 +44,39 @@ except ImportError:
 
 APP_NAME = "rdp-launcher"
 
-# xfreerdp exit codes (client/X11/xfreerdp.h) that deserve an explanation
-_ARGS = "Invalid arguments or a licensing problem on the server: see the log."
+# Bounded reconnect (ADR-0003): forced in the session .rdp, and the retry-cap log hint below
+RECONNECT_MAX_RETRIES = 5
+
+# sdl-freerdp3 3.33.1 exit codes (client/SDL/SDL3/sdl_utils.hpp, sdl::error::EXIT_CODE) that
+# deserve an explanation. 131 is the catch-all for every unmapped error (licensing, server
+# disconnects, NTLM blocked, ...): it stays unhinted so the message shows the [ERROR] line.
+# 18-24 are command-line parser errors (-1006..-1000) returned from main().
+CREDENTIALS_REJECTED = (134, 154, 159)
+PASSWORD_EXPIRED = (148, 149, 152)
+_ARGS = "Invalid FreeRDP arguments: see the log."
 _NET = "Server unreachable: check network, VPN, and host name."
 _CRED = ("Credentials rejected: check username, domain, and password. "
          "Do not keep retrying, the account may get locked.")
 _DENIED = "Account disabled, expired, or not authorized: contact IT."
 _EXPIRED = "Password expired or must be changed: change it from a Windows PC or ask IT."
 EXIT_HINTS = {
-    **dict.fromkeys((*range(16, 27), 128), _ARGS),
-    **dict.fromkeys((131, 139, 140, 141), _NET),
-    **dict.fromkeys((132, 134, 154, 159), _CRED),
-    **dict.fromkeys((148, 149, 152), _EXPIRED),
+    **dict.fromkeys(range(18, 25), _ARGS),
+    **dict.fromkeys((139, 140, 141), _NET),
+    **dict.fromkeys(CREDENTIALS_REJECTED, _CRED),
+    **dict.fromkeys(PASSWORD_EXPIRED, _EXPIRED),
     **dict.fromkeys((151, 155, 156, 157, 158), _DENIED),
+    132: "Authentication failed: check username, domain, and password; the log shows the reason.",
     133: "The server rejected the proposed security protocols.",
     135: "Account locked: contact IT.",
     143: "TLS handshake failed or the server certificate changed. If the change is "
          "expected, delete its file in ~/.config/freerdp/server/ and reconnect.",
     147: "Connection dropped during startup: unstable network or incompatible TLS.",
 }
+# Endings sdl-freerdp3 itself does not treat as errors (sdl_client_cleanup in
+# client/SDL/SDL3/sdl_context.cpp): disconnect, logoff, logoff by user, connection cancelled
+CLEAN_EXITS = (0, 1, 2, 11, 145)
 
-# Fragments of xfreerdp output -> note for the user
+# Fragments of sdl-freerdp3 output (default log level INFO) -> note for the user
 LOG_HINTS = {
     "LB_PASSWORD_IS_PK_ENCRYPTED":
         "the broker sent RDSTLS credentials, automatic login will fail "
@@ -75,8 +87,12 @@ LOG_HINTS = {
     "No certificate stored, automatically accepting":
         "first connection to this server: certificate stored. The "
         "\"HOST IDENTIFICATION\" warnings above are expected this time only.",
-    "Unexpected keyword":
-        "FreeRDP does not recognize an argument: check \"Extra arguments\".",
+    "[CommandLineParseArgumentsA]: Failed at index":
+        "FreeRDP could not parse an argument: check \"Extra arguments\".",
+    # Logged before the last attempt; running out of retries is only logged at DEBUG level
+    f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECONNECT_MAX_RETRIES})":
+        f"automatic reconnection reached its limit of {RECONNECT_MAX_RETRIES} attempts: "
+        "check network and VPN, then connect again.",
 }
 
 
@@ -115,7 +131,7 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
         "authentication level": "i:2",
         # Bounded reconnect (ADR-0003): on, at most 5 attempts (~25 s)
         "autoreconnection enabled": "i:1",
-        "autoreconnect max retries": "i:5",
+        "autoreconnect max retries": f"i:{RECONNECT_MAX_RETRIES}",
         "screen mode id": f"i:{2 if fullscreen else 1}",
         "redirectclipboard": f"i:{int(clipboard)}",
     }
@@ -124,6 +140,24 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
     if not media:
         overrides |= {"audiocapturemode": "i:0", "camerastoredirect": "s:"}
     return overrides
+
+
+def failure_message(exit_code: int, crashed: bool, output: str) -> str | None:
+    """Inline message for a finished attempt (exit code or signal, its output); None if it did not fail."""
+    if not crashed and exit_code in CLEAN_EXITS:
+        return None
+    hints = [EXIT_HINTS[exit_code]] if not crashed and exit_code in EXIT_HINTS else []
+    hints += [hint[0].upper() + hint[1:] for marker, hint in LOG_HINTS.items() if marker in output]
+    if hints:
+        return "\n".join(hints)
+    what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
+    errors = [line.strip() for line in output.splitlines() if "[ERROR]" in line]
+    return "\n".join([f"{what}: see the log", *errors[-1:]])
+
+
+def credentials_rejected(exit_code: int) -> bool:
+    """True when the server rejected the password or reports it expired (exit code of a normal exit)."""
+    return exit_code in CREDENTIALS_REJECTED + PASSWORD_EXPIRED
 
 
 def write_session_rdp(source: Path, overrides: dict[str, str]) -> Path:
@@ -148,6 +182,7 @@ class RdpLauncher(QDialog):
         self.params: dict[str, str] = {}
         self.session_rdp: Path | None = None
         self.shown_hints: set[str] = set()
+        self.attempt_output: list[str] = []
         self.freerdp = find_freerdp()
 
         self.process = QProcess(self)
@@ -240,6 +275,23 @@ class RdpLauncher(QDialog):
         btn_layout.addWidget(quit_btn)
         btn_layout.addWidget(self.connect_btn)
         layout.addLayout(btn_layout)
+
+        # Failure message (hint): no close button, cleared on the next Connect
+        self.failure_box = QFrame()
+        self.failure_box.setFrameShape(QFrame.Shape.StyledPanel)
+        failure_layout = QHBoxLayout(self.failure_box)
+        failure_icon = QLabel()
+        failure_icon.setPixmap(self.style().standardIcon(
+            QStyle.StandardPixmap.SP_MessageBoxWarning).pixmap(32, 32))
+        failure_icon.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.failure_label = QLabel()
+        self.failure_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.failure_label.setWordWrap(True)
+        self.failure_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        failure_layout.addWidget(failure_icon)
+        failure_layout.addWidget(self.failure_label, 1)
+        self.failure_box.hide()
+        layout.addWidget(self.failure_box)
 
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
@@ -359,6 +411,8 @@ class RdpLauncher(QDialog):
         s.setValue("extra_args", self.extra_edit.text())
 
         self.shown_hints.clear()
+        self.attempt_output.clear()
+        self.failure_box.hide()
         self._log(f"Starting {Path(self.freerdp).name} → {self.host_label.text()} …")
         self._log("  args: " + " ".join(
             "/p:********" if a.startswith("/p:") else a for a in args[1:]))
@@ -378,7 +432,9 @@ class RdpLauncher(QDialog):
         self.pass_edit.clear()
 
     def _read_output(self):
-        text = bytes(self.process.readAllStandardOutput()).decode(errors="replace").strip()
+        raw = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
+        self.attempt_output.append(raw)
+        text = raw.strip()
         if not text:
             return
         self._log(text)
@@ -388,13 +444,19 @@ class RdpLauncher(QDialog):
                 self._log(f"NOTE: {hint}")
 
     def _process_finished(self, exit_code: int, status):
-        if status == QProcess.ExitStatus.NormalExit:
+        crashed = status != QProcess.ExitStatus.NormalExit
+        if not crashed:
             self._log(f"Session ended (code {exit_code}).")
             if hint := EXIT_HINTS.get(exit_code):
                 self._log(f"NOTE: {hint}")
-                self.showNormal()
         else:
             self._log(f"FreeRDP terminated by signal {exit_code}.")
+        if message := failure_message(exit_code, crashed, "".join(self.attempt_output)):
+            self.failure_label.setText(message)
+            self.failure_box.show()
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
         self._cleanup()
 
     def _process_error(self, error):
