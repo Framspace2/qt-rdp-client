@@ -29,9 +29,15 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: "server" alone in docs and tickets means the target server; say "broker" explicitly when meaning the redirecting host.
 
 ## Hint
-- Definition: a user-facing explanation printed as `NOTE:` in the log pane. Exit hints map xfreerdp exit codes (`EXIT_HINTS`); log hints map markers in xfreerdp output (`LOG_HINTS`).
+- Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`). A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
 - Boundary: a hint explains; it never changes connection behavior.
 - Resolved ambiguity: each log hint is shown at most once per connection attempt (`shown_hints`).
+
+## Saved password
+- Definition: a password the launcher stores in the Secret Service when "Remember password" is ticked, keyed by account `(domain, username)` lowercased (ADR-0004).
+- Boundary: belongs to an account, not to a host or a source .rdp; it is written only after the server accepts it and deleted when the server rejects it.
+- Avoid: "cached credentials" (suggests FreeRDP or Windows caching).
+- Resolved ambiguity: `user@domain.tld` is an account with an empty domain, not the same account as `DOMAIN\user`.
 
 ## Negotiation probe
 - Definition: in `rdp-diag.py`, a raw X.224 Connection Request sent without credentials to learn which security protocols a host accepts.
