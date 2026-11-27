@@ -31,7 +31,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 ## Hint
 - Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`). A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
 - Boundary: a hint explains; it never changes connection behavior.
-- Resolved ambiguity: each log hint is shown at most once per connection attempt (`shown_hints`).
+- Resolved ambiguity: each log hint is shown at most once per connection attempt (`AttemptDigest`).
 
 ## Saved password
 - Definition: a password the launcher stores in the Secret Service when "Remember password" is ticked, keyed by account `(domain, username)` lowercased (ADR-0004).
