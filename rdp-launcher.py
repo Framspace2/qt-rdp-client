@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 try:
     from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
@@ -101,6 +102,7 @@ BROKER_RECONNECT_FAILED = (f"Connection lost: {BROKER_RECONNECT_ATTEMPTS} automa
 # (or V2) when a Windows user session logs on; its function tag is required, and malformed data
 # such as `<INVALID DATA>` does not match
 LOGON_INFO = re.compile(r"\[client_common_save_session_info\]: Logon Info V[12] \[(.*) \[\d+\]\]$")
+SAVED_PASSWORD_PLACEHOLDER = "Saved password — leave empty to use it"
 
 
 def find_freerdp() -> str | None:
@@ -254,6 +256,17 @@ def account_key(user: str, domain: str) -> tuple[str, str]:
     return domain.strip().lower(), user.strip().lower()
 
 
+def account_name(key: tuple[str, str]) -> str:
+    """The account key as `domain\\user`, or `user` when the domain is empty."""
+    return f"{key[0]}\\{key[1]}" if key[0] else key[1]
+
+
+def saved_flag_setting(key: tuple[str, str]) -> str:
+    """QSettings key of the non-secret Saved password flag (#24); quoted, because QSettings
+    reads `\\` and `/` in a key as group separators."""
+    return f"saved_password/{quote(account_name(key), safe='')}"
+
+
 class PasswordStore:
     """Saved passwords in the Secret Service through secret-tool (ADR-0005).
 
@@ -284,18 +297,21 @@ class PasswordStore:
             callback(password or None)
         self._run(["lookup", *self._attributes(key)], done)
 
-    def store(self, key: tuple[str, str], password: str):
-        account = f"{key[0]}\\{key[1]}" if key[0] else key[1]
-        self._run(["store", "--label", f"{APP_NAME}: {account}", *self._attributes(key)],
-                  self._logged("store"), password.encode())
+    def store(self, key: tuple[str, str], password: str, on_success=None):
+        """on_success() runs only when secret-tool stored the entry."""
+        self._run(["store", "--label", f"{APP_NAME}: {account_name(key)}", *self._attributes(key)],
+                  self._logged("store", on_success), password.encode())
 
-    def clear(self, key: tuple[str, str]):
-        self._run(["clear", *self._attributes(key)], self._logged("delete"))
+    def clear(self, key: tuple[str, str], on_success=None):
+        """on_success() runs only when secret-tool cleared the entry."""
+        self._run(["clear", *self._attributes(key)], self._logged("delete", on_success))
 
-    def _logged(self, what: str):
+    def _logged(self, what: str, on_success=None):
         def done(ok: bool, _out: bytes):
             if not ok:
                 self.log(f"WARNING: could not {what} the saved password ({self.program} failed).")
+            elif on_success:
+                on_success()
         return done
 
     def writing(self) -> bool:
@@ -389,6 +405,7 @@ class RdpLauncher(QDialog):
 
         self._build_ui()
         self._restore_state(initial_file)
+        self._update_password_placeholder()
 
         if not self.freerdp:
             self._log("WARNING: sdl-freerdp3 (FreeRDP 3) not found in PATH.\n"
@@ -426,6 +443,9 @@ class RdpLauncher(QDialog):
         cred_layout.addRow("Domain:", self.domain_edit)
         self.remember_chk = QCheckBox("Remember password")
         cred_layout.addRow("", self.remember_chk)
+        self.user_edit.textChanged.connect(self._update_password_placeholder)
+        self.domain_edit.textChanged.connect(self._update_password_placeholder)
+        self.remember_chk.toggled.connect(self._update_password_placeholder)
         layout.addWidget(cred_box)
 
         opts_box = QGroupBox("Options")
@@ -510,6 +530,21 @@ class RdpLauncher(QDialog):
         last_file = initial_file or s.value("last_file", "")
         if last_file and Path(last_file).is_file():
             self._load_rdp_file(Path(last_file))
+
+    def _update_password_placeholder(self, *_):
+        """Placeholder from the Saved password flag of the current account; no wallet read."""
+        key = account_key(self.user_edit.text(), self.domain_edit.text())
+        saved = (self.remember_chk.isChecked()
+                 and self.settings.value(saved_flag_setting(key), False, type=bool))
+        self.pass_edit.setPlaceholderText(SAVED_PASSWORD_PLACEHOLDER if saved else "")
+
+    def _set_saved_flag(self, key: tuple[str, str], saved: bool):
+        """The flag is a hint only, never proof that the wallet holds the entry."""
+        if saved:
+            self.settings.setValue(saved_flag_setting(key), True)
+        else:
+            self.settings.remove(saved_flag_setting(key))
+        self._update_password_placeholder()
 
     def _browse_file(self):
         start_dir = str(Path(self.file_edit.text()).parent) if self.file_edit.text() else ""
@@ -639,7 +674,7 @@ class RdpLauncher(QDialog):
         password = self.pass_edit.text()
         if not remember:
             # Unticking is the only way to forget (ADR-0004): fire and forget
-            self.passwords.clear(key)
+            self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
         elif not password.strip():
             # The wallet is read only here (ADR-0004): no unlock prompt before Connect
             # Inputs stay locked until the lookup ends: the account must not change meanwhile
@@ -670,9 +705,11 @@ class RdpLauncher(QDialog):
             self._log("Connect cancelled: a close was requested while the wallet was busy.")
             return
         if saved is None:
+            self._set_saved_flag(key, False)
             self._log("No saved password for this account.")
             self._ask_password()
             return
+        self._log("Using the saved password.")
         self._launch(rdp_file, user, domain, key, saved, typed=False)
 
     def _launch(self, rdp_file: Path, user: str, domain: str, key: tuple[str, str] | None,
@@ -737,7 +774,12 @@ class RdpLauncher(QDialog):
     def _store_if_confirmed(self):
         """Store the typed password once, when the Logon confirmation is seen (ADR-0008)."""
         if self.digest.logon_confirmed and self.session_key and self.session_password:
-            self.passwords.store(self.session_key, self.session_password)
+            key = self.session_key
+
+            def stored():
+                self._log(f"Password saved for {account_name(key)}.")
+                self._set_saved_flag(key, True)
+            self.passwords.store(key, self.session_password, stored)
             self.session_password = None
 
     def _log_notes(self, markers: list[str]):
@@ -756,8 +798,8 @@ class RdpLauncher(QDialog):
             self._log(f"FreeRDP terminated by signal {exit_code}.")
         # Only deletion follows the exit code (ADR-0007, ADR-0008): a signal decides nothing
         if not crashed and password_unusable(exit_code):
-            if self.session_key:
-                self.passwords.clear(self.session_key)
+            if key := self.session_key:
+                self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
             self.pass_edit.clear()
         if self.digest.logon_confirmed:
             self.reconnect_attempts = 0  # the session was up: a later drop starts a new series
