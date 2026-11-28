@@ -420,9 +420,8 @@ class SavedPasswordWiringTest(FakeToolsTest):
     def test_close_requested_is_cancelled_by_a_new_connect(self):
         w = self.start_held_store()
         w.close()
-        self.assertTrue(w.isMinimized() and w.close_requested)
-        w.showNormal()
-        (self.bin / "freerdp_exit").write_text("134")
+        self.assertTrue(w.close_requested)
+        (self.bin / "freerdp_exit").write_text("0")
         (self.bin / "freerdp_output").write_text("[]")
         hold = self.bin / "freerdp_hold"
         hold.write_text("")
@@ -434,16 +433,26 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertTrue(wait_until(lambda: not w.passwords.running))
         hold.unlink()
         self.assertTrue(wait_until(lambda: not w._running() and not w.passwords.writing()))
+        self.assertFalse(w.close_requested)
         self.assertFalse(w._closed)
-        self.assertFalse(w.failure_box.isHidden())
 
-    def test_close_requested_is_dropped_when_the_window_was_restored(self):
-        w = self.start_held_store()
-        w.close()
-        w.showNormal()
-        self.release_store()
-        self.assertTrue(wait_until(lambda: not w.passwords.writing()))
-        self.assertTrue(wait_until(lambda: not w.close_requested))
+    def test_escape_during_a_running_session_minimizes_and_keeps_it(self):
+        (self.bin / "freerdp_exit").write_text("0")
+        (self.bin / "freerdp_output").write_text("[]")
+        hold = self.bin / "freerdp_hold"
+        hold.write_text("")
+        self.addCleanup(hold.unlink, missing_ok=True)
+        w = self.window
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w._running()))
+        w.reject()
+        self.assertTrue(w._running())
+        self.assertFalse(w._closed)
+        self.assertFalse(w.close_requested)
+        self.assertNotIn("wallet", w.log_view.toPlainText())
+        hold.unlink()
+        self.assertTrue(wait_until(lambda: not w._running()))
         self.assertFalse(w._closed)
 
     def test_repeated_close_logs_the_wait_once(self):
