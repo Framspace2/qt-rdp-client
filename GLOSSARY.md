@@ -38,3 +38,9 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Boundary: belongs to an account, not to a host or a source .rdp; it is written only after the server accepts it and deleted when the server rejects it.
 - Avoid: "cached credentials" (suggests FreeRDP or Windows caching).
 - Resolved ambiguity: `user@domain.tld` is an account with an empty domain, not the same account as `DOMAIN\user`.
+
+## Logon confirmation
+- Definition: a `Logon Info V1` or `Logon Info V2` line in the FreeRDP output (the server's Save Session Info, sent when a Windows user session logs on) whose username matches the account used at Connect (ADR-0008).
+- Boundary: is the only signal that stores a typed password; an exit code, clean or not, never does.
+- Avoid: "successful connection" (FreeRDP connects successfully even when a wrong TLS-only autologon lands on the Windows logon screen).
+- Resolved ambiguity: the username is compared case-insensitively, the domain is not; for `user@domain.tld` the part before `@` is compared.
