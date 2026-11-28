@@ -155,6 +155,8 @@ class FailureBoxSmokeTest(unittest.TestCase):
         rdp.write_text("full address:s:host.invalid\n", encoding="utf-8")
         self.window = launcher.RdpLauncher(str(rdp))
         self.addCleanup(self.window.deleteLater)
+        # Connect with "Remember password" unticked clears the entry: never reach the real wallet
+        self.window.passwords.program = str(Path(tmp.name) / "no-secret-tool")
 
     def test_hidden_shown_on_failure_cleared_on_connect(self):
         w = self.window

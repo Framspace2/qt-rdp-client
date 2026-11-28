@@ -5,7 +5,7 @@ RDP Quick Launcher — Qt GUI to launch RDP connections with FreeRDP 3.
 Select a .rdp file, enter username and password, and sdl-freerdp3 starts.
 
 Dependencies (Arch / CachyOS):
-    sudo pacman -S pyside6 freerdp
+    sudo pacman -S pyside6 freerdp libsecret
 (or python-pyqt6 instead of pyside6)
 
 Usage:
@@ -212,6 +212,81 @@ def password_unusable(exit_code: int) -> bool:
     return exit_code in CREDENTIALS_REJECTED + PASSWORD_EXPIRED
 
 
+def account_key(user: str, domain: str) -> tuple[str, str]:
+    """Saved password key (ADR-0004): (domain, username) lowercased, split the way FreeRDP reads /u."""
+    user, domain = user.strip(), domain.strip()
+    if "\\" in user:
+        domain, _, user = user.partition("\\")
+    elif "@" in user:
+        # user@domain.tld is a whole account name with no separate domain
+        domain = ""
+    return domain.strip().lower(), user.strip().lower()
+
+
+class PasswordStore:
+    """Saved passwords in the Secret Service through secret-tool (ADR-0005).
+
+    Every call is asynchronous (QProcess signals): an unlock prompt never blocks the GUI.
+    The password travels only on secret-tool's stdin (store) or stdout (lookup).
+    """
+
+    program = "secret-tool"
+
+    def __init__(self, parent, log):
+        self.parent = parent
+        self.log = log
+        # Running processes stay referenced here until they end, or Python would collect them
+        self.running: set[QProcess] = set()
+
+    @staticmethod
+    def _attributes(key: tuple[str, str]) -> list[str]:
+        # Same attributes for every call: store then replaces the entry instead of adding one
+        return ["application", APP_NAME, "domain", key[0], "username", key[1]]
+
+    def lookup(self, key: tuple[str, str], callback):
+        """callback(password) with the saved password, or None when there is none or the read failed."""
+        def done(ok: bool, out: bytes):
+            password = out.decode(errors="replace").removesuffix("\n") if ok else ""
+            callback(password or None)
+        self._run(["lookup", *self._attributes(key)], done)
+
+    def store(self, key: tuple[str, str], password: str):
+        account = f"{key[0]}\\{key[1]}" if key[0] else key[1]
+        self._run(["store", "--label", f"{APP_NAME}: {account}", *self._attributes(key)],
+                  self._logged("store"), password.encode())
+
+    def clear(self, key: tuple[str, str]):
+        self._run(["clear", *self._attributes(key)], self._logged("delete"))
+
+    def _logged(self, what: str):
+        def done(ok: bool, _out: bytes):
+            if not ok:
+                self.log(f"WARNING: could not {what} the saved password ({self.program} failed).")
+        return done
+
+    def _run(self, args: list[str], done, stdin: bytes = b""):
+        proc = QProcess(self.parent)
+        self.running.add(proc)
+
+        def end(ok: bool):
+            if proc not in self.running:
+                return
+            self.running.discard(proc)
+            out = bytes(proc.readAllStandardOutput()) if ok else b""
+            proc.deleteLater()
+            done(ok, out)
+
+        proc.finished.connect(lambda code, status: end(
+            status == QProcess.ExitStatus.NormalExit and code == 0))
+        proc.errorOccurred.connect(
+            lambda error: end(False) if error == QProcess.ProcessError.FailedToStart else None)
+        proc.start(self.program, args)
+        # Written before start completes: QProcess buffers it; no trailing newline, then EOF
+        if stdin:
+            proc.write(stdin)
+        proc.closeWriteChannel()
+
+
 def write_session_rdp(source: Path, overrides: dict[str, str]) -> Path:
     """Private copy of the .rdp with the keys chosen in the GUI (0600, in XDG_RUNTIME_DIR)."""
     lines = [line for line in read_rdp_lines(source) if rdp_key(line) not in overrides]
@@ -235,6 +310,11 @@ class RdpLauncher(QDialog):
         self.session_rdp: Path | None = None
         self.digest = AttemptDigest()
         self.freerdp = find_freerdp()
+        self.passwords = PasswordStore(self, self._log)
+        # Account of the running session, captured at Connect (the fields may change meanwhile),
+        # and the typed password to save if the session accepts it; both dropped in _cleanup
+        self.session_key: tuple[str, str] | None = None
+        self.session_password: str | None = None
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -279,6 +359,8 @@ class RdpLauncher(QDialog):
         cred_layout.addRow("Username:", self.user_edit)
         cred_layout.addRow("Password:", self.pass_edit)
         cred_layout.addRow("Domain:", self.domain_edit)
+        self.remember_chk = QCheckBox("Remember password")
+        cred_layout.addRow("", self.remember_chk)
         layout.addWidget(cred_box)
 
         opts_box = QGroupBox("Options")
@@ -358,6 +440,7 @@ class RdpLauncher(QDialog):
         self.scale_spin.setValue(s.value("scale", 120, type=int))
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
+        self.remember_chk.setChecked(s.value("remember_password", False, type=bool))
         self.extra_edit.setText(s.value("extra_args", ""))
         last_file = initial_file or s.value("last_file", "")
         if last_file and Path(last_file).is_file():
@@ -411,7 +494,7 @@ class RdpLauncher(QDialog):
         return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
                                  self.drives_chk.isChecked(), self.media_chk.isChecked())
 
-    def _build_args(self, rdp: Path) -> list[str]:
+    def _build_args(self, rdp: Path, password: str) -> list[str]:
         user = self.user_edit.text().strip()
         domain = self.domain_edit.text().strip()
         args = [str(rdp), f"/u:{user}"]
@@ -419,7 +502,7 @@ class RdpLauncher(QDialog):
         if domain and "\\" not in user and "@" not in user:
             args.append(f"/d:{domain}")
         args += [
-            f"/p:{self.pass_edit.text()}",
+            f"/p:{password}",
             "/cert:ignore" if self.cert_chk.isChecked() else "/cert:tofu",
             # With multitransport the RDS broker sends RDSTLS credentials that the
             # target server rejects: the Windows login screen appears
@@ -436,15 +519,44 @@ class RdpLauncher(QDialog):
         if not self.file_edit.text() or not rdp_file.is_file():
             QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
             return
-        for edit, what in ((self.user_edit, "the username"), (self.pass_edit, "the password")):
-            if not edit.text().strip():
-                QMessageBox.warning(self, "Missing value", f"Enter {what}.")
-                edit.setFocus()
-                return
+        if not self.user_edit.text().strip():
+            QMessageBox.warning(self, "Missing value", "Enter the username.")
+            self.user_edit.setFocus()
+            return
 
+        key = account_key(self.user_edit.text(), self.domain_edit.text())
+        remember = self.remember_chk.isChecked()
+        password = self.pass_edit.text()
+        if not remember:
+            # Unticking is the only way to forget (ADR-0004): fire and forget
+            self.passwords.clear(key)
+        elif not password.strip():
+            # The wallet is read only here (ADR-0004): no unlock prompt before Connect
+            self.connect_btn.setEnabled(False)
+            self.passwords.lookup(key, lambda saved: self._lookup_done(rdp_file, key, saved))
+            return
+        if not password.strip():
+            self._ask_password()
+            return
+        self._launch(rdp_file, key if remember else None, password, typed=True)
+
+    def _ask_password(self):
+        QMessageBox.warning(self, "Missing value", "Enter the password.")
+        self.pass_edit.setFocus()
+
+    def _lookup_done(self, rdp_file: Path, key: tuple[str, str], saved: str | None):
+        self.connect_btn.setEnabled(True)
+        if saved is None:
+            self._log("No saved password for this account.")
+            self._ask_password()
+            return
+        self._launch(rdp_file, key, saved, typed=False)
+
+    def _launch(self, rdp_file: Path, key: tuple[str, str] | None, password: str, typed: bool):
+        """Start the session; key is the account whose Saved password follows the outcome, if any."""
         try:
             self.session_rdp = write_session_rdp(rdp_file, self._session_overrides())
-            args = self._build_args(self.session_rdp)
+            args = self._build_args(self.session_rdp, password)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
             self._cleanup()
@@ -460,6 +572,10 @@ class RdpLauncher(QDialog):
         s.setValue("share_drives", self.drives_chk.isChecked())
         s.setValue("share_media", self.media_chk.isChecked())
         s.setValue("extra_args", self.extra_edit.text())
+        s.setValue("remember_password", self.remember_chk.isChecked())
+        self.session_key = key
+        # A password that came from the wallet is not written back
+        self.session_password = password if typed and key else None
 
         self.digest.reset()
         self.failure_box.hide()
@@ -502,6 +618,13 @@ class RdpLauncher(QDialog):
                 self._log(f"NOTE: {hint}")
         else:
             self._log(f"FreeRDP terminated by signal {exit_code}.")
+        # Saved password follows the outcome (ADR-0004, ADR-0007): a signal decides nothing
+        if not crashed and password_unusable(exit_code):
+            if self.session_key:
+                self.passwords.clear(self.session_key)
+            self.pass_edit.clear()
+        elif not crashed and self.session_key and self.session_password:
+            self.passwords.store(self.session_key, self.session_password)
         if message := failure_message(exit_code, crashed, self.digest.text()):
             self.failure_label.setText(message)
             self.failure_box.show()
@@ -519,6 +642,8 @@ class RdpLauncher(QDialog):
         if self.session_rdp:
             self.session_rdp.unlink(missing_ok=True)
             self.session_rdp = None
+        self.session_key = None
+        self.session_password = None
         self._set_running(False)
 
     def closeEvent(self, event):
