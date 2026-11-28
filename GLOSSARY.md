@@ -40,7 +40,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: `user@domain.tld` is an account with an empty domain, not the same account as `DOMAIN\user`.
 
 ## Logon confirmation
-- Definition: a `Logon Info V1` or `Logon Info V2` line from `client_common_save_session_info` (its tag is required) in the FreeRDP output (the server's Save Session Info, sent when a Windows user session logs on) whose username matches the account used at Connect (ADR-0008).
+- Definition: a line from FreeRDP's `client_common_save_session_info` (tag required), `Logon Info V1` or `Logon Info V2`, whose username matches the account used at Connect (ADR-0008).
 - Boundary: is the only signal that stores a typed password; an exit code, clean or not, never does.
 - Avoid: "successful connection" (FreeRDP connects successfully even when a wrong TLS-only autologon lands on the Windows logon screen).
 - Resolved ambiguity: the username is compared case-insensitively, the domain is not; for `user@domain.tld` the part before `@` is compared.

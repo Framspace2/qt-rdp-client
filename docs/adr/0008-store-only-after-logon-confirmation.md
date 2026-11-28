@@ -23,6 +23,8 @@ Other FreeRDP-based clients (Remmina `rco_on_connect`, KRDC `RdpSession::State::
 - A server that never sends Save Session Info (xrdp, some non-Windows hosts), or a session dropped before logon, never gets a password saved: the captain types it again. Raising FreeRDP's log level above INFO (in "Extra arguments") hides the line and has the same effect.
 - An account whose logged-on name differs from the typed one (a UPN whose prefix is not the account name) is not saved.
 - The rule depends on FreeRDP's log wording; a change there fails safe (nothing stored).
+- A user-set `WLOG_PREFIX` (or a FreeRDP change to the log prefix) stops the match and nothing is stored (fails safe).
+- Wallet operations run one at a time: a store waiting on an unanswered unlock prompt delays later lookups and closing the window until the prompt is answered or cancelled.
 
 ## Rejected alternatives
 
