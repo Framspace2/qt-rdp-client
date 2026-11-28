@@ -1,6 +1,6 @@
 # ADR-0004: Saved password is opt-in, keyed per account, and deleted on rejection
 
-- Status: accepted (decision recorded; implementation pending; Secret Service client: [ADR-0005](0005-secret-tool-as-secret-service-client.md); exit 132 no longer counts as rejected: amended by [ADR-0007](0007-exit-132-keeps-saved-password.md))
+- Status: accepted (decision recorded; implementation pending; Secret Service client: [ADR-0005](0005-secret-tool-as-secret-service-client.md); exit 132 no longer counts as rejected: amended by [ADR-0007](0007-exit-132-keeps-saved-password.md); decision 3 (when a password counts as accepted) replaced by [ADR-0008](0008-store-only-after-logon-confirmation.md))
 - Date: 2026-11-27
 - Decision ticket: [#6](https://github.com/Framspace2/qt-rdp-client/issues/6)
 
