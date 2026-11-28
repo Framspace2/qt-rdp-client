@@ -96,6 +96,9 @@ RECONNECT_MARKER = "Attempting reconnect ("
 RETRY_CAP_MARKER = f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECONNECT_MAX_RETRIES})"
 RETRY_CAP_HINT = (f"automatic reconnection used its last of {RECONNECT_MAX_RETRIES} attempts: "
                   "check network and VPN, then connect again.")
+# Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
+# (or V2) when a Windows user session logs on; malformed data such as `<INVALID DATA>` does not match
+LOGON_INFO = re.compile(r"Logon Info V[12] \[(.*) \[\d+\]\]$")
 
 
 def find_freerdp() -> str | None:
@@ -149,17 +152,32 @@ def log_hint_markers(text: str) -> list[str]:
     return [marker for marker in LOG_HINTS if marker in text]
 
 
+def logon_confirmed(line: str, key: tuple[str, str]) -> bool:
+    """True when line is a Logon confirmation for the account key (ADR-0008): the logged-on
+    username matches case-insensitively, the domain is not compared, user@domain.tld compares
+    the part before @."""
+    match = LOGON_INFO.search(line.strip())
+    if not match:
+        return False
+    logged_on = match[1].rpartition("\\")[2].strip().lower()
+    expected = key[1].partition("@")[0]
+    return bool(expected) and logged_on == expected
+
+
 class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
     Keeps the first line of each log-hint marker, the last [ERROR] line, and the last
-    reconnect line; a partial trailing line waits in a carry buffer for the next read.
+    reconnect line, and whether a Logon confirmation for logon_key was seen; a partial trailing
+    line waits in a carry buffer for the next read.
     """
 
     def __init__(self):
         self.reset()
 
-    def reset(self):
+    def reset(self, logon_key: tuple[str, str] | None = None):
+        self.logon_key = logon_key
+        self.logon_confirmed = False
         self.carry = ""
         self.hint_lines: dict[str, str] = {}
         self.last_error = ""
@@ -183,6 +201,8 @@ class AttemptDigest:
             self.last_error = line
         if RECONNECT_MARKER in line:
             self.last_reconnect = line
+        if self.logon_key and logon_confirmed(line, self.logon_key):
+            self.logon_confirmed = True
         return new
 
     def text(self) -> str:
@@ -316,7 +336,7 @@ class RdpLauncher(QDialog):
         self.freerdp = find_freerdp()
         self.passwords = PasswordStore(self, self._log)
         # Account of the running session, captured at Connect (the fields may change meanwhile),
-        # and the typed password to save if the session accepts it; both dropped in _cleanup
+        # and the typed password to save on a Logon confirmation; both dropped in _cleanup
         self.session_key: tuple[str, str] | None = None
         self.session_password: str | None = None
         self._closed = False  # a lookup that ends after the window closed must not launch
@@ -594,7 +614,7 @@ class RdpLauncher(QDialog):
         # A password that came from the wallet is not written back
         self.session_password = password if typed and key else None
 
-        self.digest.reset()
+        self.digest.reset(key)
         self.failure_box.hide()
         self._log(f"Starting {Path(self.freerdp).name} → {self.host_label.text()} …")
         self._log("  args: " + " ".join(
@@ -621,6 +641,13 @@ class RdpLauncher(QDialog):
         if text:
             self._log(text)
         self._log_notes(new_markers)
+        self._store_if_confirmed()
+
+    def _store_if_confirmed(self):
+        """Store the typed password once, when the Logon confirmation is seen (ADR-0008)."""
+        if self.digest.logon_confirmed and self.session_key and self.session_password:
+            self.passwords.store(self.session_key, self.session_password)
+            self.session_password = None
 
     def _log_notes(self, markers: list[str]):
         for marker in markers:
@@ -628,6 +655,7 @@ class RdpLauncher(QDialog):
 
     def _process_finished(self, exit_code: int, status):
         self._log_notes(self.digest.finish())
+        self._store_if_confirmed()
         crashed = status != QProcess.ExitStatus.NormalExit
         if not crashed:
             self._log(f"Session ended (code {exit_code}).")
@@ -635,13 +663,11 @@ class RdpLauncher(QDialog):
                 self._log(f"NOTE: {hint}")
         else:
             self._log(f"FreeRDP terminated by signal {exit_code}.")
-        # Saved password follows the outcome (ADR-0004, ADR-0007): a signal decides nothing
+        # Only deletion follows the exit code (ADR-0007, ADR-0008): a signal decides nothing
         if not crashed and password_unusable(exit_code):
             if self.session_key:
                 self.passwords.clear(self.session_key)
             self.pass_edit.clear()
-        elif not crashed and self.session_key and self.session_password:
-            self.passwords.store(self.session_key, self.session_password)
         if message := failure_message(exit_code, crashed, self.digest.text()):
             self.failure_label.setText(message)
             self.failure_box.show()

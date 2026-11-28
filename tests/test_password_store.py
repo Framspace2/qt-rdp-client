@@ -43,16 +43,21 @@ if sys.argv[1] == "lookup":
 sys.exit(behavior.get("exit", 0))
 """
 
-# Answers --version like FreeRDP 3; otherwise records FREERDP_ARGS and exits with the code in
-# freerdp_exit ("kill" ends it by a signal)
+# Answers --version like FreeRDP 3; otherwise records FREERDP_ARGS, writes each chunk of the
+# JSON list in freerdp_output (flushed, with a pause between, so chunks arrive as separate reads)
+# and exits with the code in freerdp_exit ("kill" ends it by a signal)
 FAKE_FREERDP = f"""#!{sys.executable}
-import os, signal, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 if sys.argv[1:] == ["--version"]:
     print("This is FreeRDP version 3.33.1")
     sys.exit(0)
 (here / "freerdp_args").write_text(os.environ.get("FREERDP_ARGS", ""))
+for chunk in json.loads((here / "freerdp_output").read_text()):
+    sys.stdout.write(chunk)
+    sys.stdout.flush()
+    time.sleep(0.2)
 while (here / "freerdp_hold").exists():  # keeps the session running until the test releases it
     time.sleep(0.01)
 code = (here / "freerdp_exit").read_text().strip()
@@ -60,6 +65,11 @@ if code == "kill":
     os.kill(os.getpid(), signal.SIGKILL)
 sys.exit(int(code))
 """
+
+
+LOG_PREFIX = "[12:00:00:000] [1234:5678] [INFO][com.freerdp.client.common] - [client_common_save_session_info]: "
+# Logon confirmation for the dialog's account CONTOSO\\First.Last
+LOGON_LINE = LOG_PREFIX + "Logon Info V2 [CONTOSO\\first.last [3]]\n"
 
 
 def wait_until(condition, timeout_ms: int = 5000) -> bool:
@@ -90,6 +100,35 @@ class AccountKeyTest(unittest.TestCase):
                 self.assertEqual(launcher.account_key(user, domain), expected)
 
 
+class LogonConfirmedTest(unittest.TestCase):
+    def test_table(self):
+        key = ("contoso", "first.last")
+        table = [
+            ("Logon Info V1 [CONTOSO\\first.last [1]]", key, True),
+            ("Logon Info V2 [CONTOSO\\first.last [3]]", key, True),
+            (LOGON_LINE, key, True),
+            ("Logon Info V2 [contoso\\FIRST.LAST [12]]", key, True),
+            ("Logon Info V2 [OTHERDOM\\first.last [3]]", key, True),
+            ("Logon Info V2 [first.last [3]]", ("", "first.last"), True),
+            ("Logon Info V2 [CONTOSO\\first.last [3]]", ("", "first.last@contoso.example"), True),
+            ("Logon Info V2 [CONTOSO\\first.last [3]]", ("", "other@contoso.example"), False),
+            ("Logon Info V2 [CONTOSO\\Jane Q. Doe [7]]", ("contoso", "jane q. doe"), True),
+            ("Logon Info V2 [CONTOSO\\someone.else [3]]", key, False),
+            ("Logon Info V2 [CONTOSO\\first.lastx [3]]", key, False),
+            ("Logon Info V2 [CONTOSO\\first.last]", key, False),
+            ("Logon Info V2 [CONTOSO\\ [3]]", ("contoso", ""), False),
+            ("Logon Info V2 [<INVALID DATA>]", key, False),
+            ("Logon Plain Notify []", key, False),
+            ("Logon Extended Info [CONTOSO\\first.last [3]]", key, False),
+            ("Logon Info V3 [CONTOSO\\first.last [3]]", key, False),
+            ("Connected to CONTOSO\\first.last", key, False),
+            ("", key, False),
+        ]
+        for line, account, expected in table:
+            with self.subTest(line=line, account=account):
+                self.assertIs(launcher.logon_confirmed(LOG_PREFIX + line, account), expected)
+
+
 class FakeToolsTest(unittest.TestCase):
     """Fake secret-tool and sdl-freerdp3 first on PATH, a headless Qt event loop."""
 
@@ -103,6 +142,7 @@ class FakeToolsTest(unittest.TestCase):
             (self.bin / name).chmod(0o755)
         self.behave()
         (self.bin / "freerdp_exit").write_text("0")
+        (self.bin / "freerdp_output").write_text("[]")
         saved_path = os.environ["PATH"]
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{saved_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", saved_path)
@@ -214,10 +254,12 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.addCleanup(self.window.deleteLater)
         self.window.user_edit.setText("CONTOSO\\First.Last")
 
-    def connect(self, password: str, remember: bool, freerdp_exit: str = "0", typed_midway: str = ""):
-        """Connect and wait for the attempt to end; typed_midway is typed into the password field
-        while the fake FreeRDP session runs, before it exits."""
+    def connect(self, password: str, remember: bool, freerdp_exit: str = "0", typed_midway: str = "",
+                output: tuple[str, ...] = ()):
+        """Connect and wait for the attempt to end; the fake FreeRDP writes the output chunks, and
+        typed_midway is typed into the password field while it runs, before it exits."""
         (self.bin / "freerdp_exit").write_text(freerdp_exit)
+        (self.bin / "freerdp_output").write_text(json.dumps(list(output)))
         w = self.window
         w.remember_chk.setChecked(remember)
         w.pass_edit.setText(password)
@@ -249,7 +291,7 @@ class SavedPasswordWiringTest(FakeToolsTest):
 
     def test_saved_password_reaches_freerdp_via_args_env(self):
         self.behave(lookup_stdout=SAVED)
-        self.connect("", remember=True)
+        self.connect("", remember=True, output=(LOGON_LINE,))
         self.assertEqual(self.freerdp_password(), SAVED)
         self.assertEqual(self.ops(), ["lookup"])  # not stored again
         self.assertEqual(self.warnings, [])
@@ -262,8 +304,9 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual(self.warnings, ["Enter the password."])
         self.assertTrue(self.window.connect_btn.isEnabled())
 
-    def test_typed_password_stored_after_clean_exit(self):
-        self.connect(PASSWORD, remember=True)
+    def test_typed_password_stored_once_on_logon_confirmation(self):
+        # The line repeats (a reconnect logs on again): still one store
+        self.connect(PASSWORD, remember=True, output=(LOGON_LINE, LOGON_LINE))
         self.assertEqual(self.freerdp_password(), PASSWORD)
         [call] = self.calls()
         self.assertEqual((call["argv"][0], call["stdin"]), ("store", PASSWORD))
@@ -271,9 +314,56 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertIsNone(self.window.session_password)
         self.assertEqual(self.window.pass_edit.text(), "")
 
-    def test_exit_132_keeps_and_stores(self):
-        self.connect(PASSWORD, remember=True, freerdp_exit="132")
+    def test_store_happens_when_the_line_is_seen(self):
+        # The fake FreeRDP writes its output, then holds: the store must start before it exits
+        w = self.window
+        hold = self.bin / "freerdp_hold"
+        hold.write_text("")
+        self.addCleanup(hold.unlink, missing_ok=True)
+        (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
+        w.remember_chk.setChecked(True)
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: self.ops() == ["store"]))
+        self.assertTrue(w._running())
+        self.assertIsNone(w.session_password)
+        hold.unlink()
+        self.assertTrue(wait_until(lambda: not w.passwords.running and not w._running()))
         self.assertEqual(self.ops(), ["store"])
+
+    def test_logon_then_rejected_exit_stores_then_clears(self):
+        self.connect(PASSWORD, remember=True, freerdp_exit="134", output=(LOGON_LINE,))
+        self.assertEqual(self.ops(), ["store", "clear"])
+        [store, _clear] = self.calls()
+        self.assertEqual(store["stdin"], PASSWORD)
+
+    def test_no_logon_confirmation_stores_nothing(self):
+        for code in ("0", "2", "11", "145", "131", "132"):
+            with self.subTest(code=code):
+                (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                self.connect(PASSWORD, remember=True, freerdp_exit=code,
+                             output=(LOG_PREFIX + "Logon Plain Notify []\n",))
+                self.assertEqual(self.ops(), [])
+                self.assertEqual(self.freerdp_password(), PASSWORD)
+
+    def test_logon_confirmation_for_another_user_stores_nothing(self):
+        self.connect(PASSWORD, remember=True,
+                     output=(LOG_PREFIX + "Logon Info V2 [CONTOSO\\someone.else [3]]\n",))
+        self.assertEqual(self.ops(), [])
+
+    def test_logon_line_split_across_reads_is_detected(self):
+        half = LOGON_LINE.index("first.last") + 3  # inside the Logon data
+        self.connect(PASSWORD, remember=True, output=(LOGON_LINE[:half], LOGON_LINE[half:]))
+        self.assertEqual(self.ops(), ["store"])
+
+    def test_logon_line_without_trailing_newline_is_detected(self):
+        self.connect(PASSWORD, remember=True, output=(LOGON_LINE.rstrip("\n"),))
+        self.assertEqual(self.ops(), ["store"])
+
+    def test_exit_132_deletes_nothing(self):
+        self.behave(lookup_stdout=SAVED)
+        self.connect("", remember=True, freerdp_exit="132")
+        self.assertEqual(self.ops(), ["lookup"])
 
     def test_rejected_or_expired_clears_entry_and_field(self):
         # _launch already empties the field, so the end-of-session clear only matters for
@@ -325,7 +415,7 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual(self.ops(), [])
 
     def test_unticked_connect_clears_and_connects(self):
-        self.connect(PASSWORD, remember=False)
+        self.connect(PASSWORD, remember=False, output=(LOGON_LINE,))
         self.assertEqual(self.ops(), ["clear"])
         self.assertEqual(self.freerdp_password(), PASSWORD)
         self.assert_password_never_on_argv_or_env(PASSWORD)
