@@ -566,7 +566,7 @@ class RdpLauncher(QDialog):
     def _connect(self):
         if self._running():
             return
-        self.close_requested = False  # a new attempt cancels an earlier close
+        self.close_requested = False  # A new Connect cancels a close requested while wallet writes were pending
         rdp_file = Path(self.file_edit.text())
         if not self.file_edit.text() or not rdp_file.is_file():
             QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
@@ -740,11 +740,9 @@ class RdpLauncher(QDialog):
 
     def _wallet_idle(self):
         if self.close_requested and not self._running() and not self.passwords.writing():
-            # Restored in the meantime: the user changed their mind
-            minimized = self.isMinimized()
+            # Window state is not consulted: Wayland reports no minimized state
             self.close_requested = False
-            if minimized:
-                self.close()
+            self.close()
 
     def _log(self, message: str):
         self.log_view.appendPlainText(message)
