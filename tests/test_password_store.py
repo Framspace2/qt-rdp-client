@@ -28,7 +28,7 @@ PASSWORD = "S3cret pw\\x"
 SAVED = "saved-Pw!"
 
 # Records argv, environment and stdin of each call as a JSON line; behavior.json sets the
-# lookup output, the lookup and store delays and the exit code
+# lookup output, the lookup delay and the exit code
 FAKE_SECRET_TOOL = f"""#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
@@ -37,7 +37,6 @@ behavior = json.loads((here / "behavior.json").read_text())
 stdin = sys.stdin.buffer.read().decode()
 start = time.time()
 if sys.argv[1] == "store":
-    time.sleep(behavior.get("store_delay", 0))
     while (here / "store_hold").exists():  # keeps the store running until the test releases it
         time.sleep(0.01)
 with open(here / "calls.jsonl", "a") as log:
@@ -163,11 +162,9 @@ class FakeToolsTest(unittest.TestCase):
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{saved_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", saved_path)
 
-    def behave(self, lookup_stdout: str = "", exit_code: int = 0, lookup_delay: float = 0,
-               store_delay: float = 0):
+    def behave(self, lookup_stdout: str = "", exit_code: int = 0, lookup_delay: float = 0):
         (self.bin / "behavior.json").write_text(json.dumps(
-            {"lookup_stdout": lookup_stdout, "exit": exit_code, "lookup_delay": lookup_delay,
-             "store_delay": store_delay}))
+            {"lookup_stdout": lookup_stdout, "exit": exit_code, "lookup_delay": lookup_delay}))
 
     def calls(self) -> list[dict]:
         log = self.bin / "calls.jsonl"
@@ -239,6 +236,22 @@ class PasswordStoreTest(FakeToolsTest):
             attributes[argv[0]] = argv[1:]
         expected = ["application", "rdp-launcher", "domain", "contoso", "username", "first.last"]
         self.assertEqual(attributes, {"lookup": expected, "store": expected, "clear": expected})
+
+    def test_queue_continues_after_a_callback_raises(self):
+        reported = []
+        saved = sys.excepthook
+        sys.excepthook = lambda *exc: reported.append(exc)
+        self.addCleanup(setattr, sys, "excepthook", saved)
+
+        def boom(_password):
+            raise RuntimeError("callback failed")
+
+        self.behave(lookup_stdout=SAVED)
+        self.store.lookup(self.KEY, boom)
+        self.store.store(self.KEY, PASSWORD)
+        self.settle()
+        self.assertEqual([call["argv"][0] for call in self.calls()], ["lookup", "store"])
+        self.assertTrue(reported)
 
     def test_store_failure_is_logged_without_password(self):
         self.behave(exit_code=1)
@@ -355,20 +368,11 @@ class SavedPasswordWiringTest(FakeToolsTest):
         [store, _clear] = self.calls()
         self.assertEqual(store["stdin"], PASSWORD)
 
-    def test_slow_store_then_rejected_exit_clears_only_after_store_ended(self):
+    def test_held_store_then_rejected_exit_clears_only_after_store_ended(self):
         # The store is still held when FreeRDP exits with 134: the clear must wait for it
-        w = self.window
-        hold = self.bin / "store_hold"
-        hold.write_text("")
-        self.addCleanup(hold.unlink, missing_ok=True)
-        (self.bin / "freerdp_exit").write_text("134")
-        (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
-        w.remember_chk.setChecked(True)
-        w.pass_edit.setText(PASSWORD)
-        w._connect()
-        self.assertTrue(wait_until(lambda: not w._running() and w.passwords.writing()))
+        w = self.start_held_store("134")
         self.assertEqual(self.ops(), [])  # the held store has not logged yet, the clear is queued
-        hold.unlink()
+        self.release_store()
         self.assertTrue(wait_until(lambda: not w.passwords.running and not w.passwords.writing()))
         [store, clear] = self.calls()
         self.assertEqual((store["argv"][0], clear["argv"][0]), ("store", "clear"))
@@ -395,18 +399,58 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertTrue(wait_until(lambda: w._closed))
         self.assertEqual(self.ops(), ["store"])
 
-    def start_held_store(self):
+    def start_held_store(self, freerdp_exit: str = "0"):
         """Connect so that the store is running (held by the fake secret-tool) after the session ended."""
         hold = self.bin / "store_hold"
         hold.write_text("")
         self.addCleanup(hold.unlink, missing_ok=True)
         w = self.window
+        (self.bin / "freerdp_exit").write_text(freerdp_exit)
         (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
         w.remember_chk.setChecked(True)
         w.pass_edit.setText(PASSWORD)
         w._connect()
         self.assertTrue(wait_until(lambda: w.passwords.writing() and not w._running()))
         return w
+
+    def test_escape_closes_an_idle_window(self):
+        self.window.reject()
+        self.assertTrue(self.window._closed)
+
+    def test_close_requested_is_cancelled_by_a_new_connect(self):
+        w = self.start_held_store()
+        w.close()
+        self.assertTrue(w.isMinimized() and w.close_requested)
+        w.showNormal()
+        (self.bin / "freerdp_exit").write_text("134")
+        (self.bin / "freerdp_output").write_text("[]")
+        hold = self.bin / "freerdp_hold"
+        hold.write_text("")
+        self.addCleanup(hold.unlink, missing_ok=True)
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w._running()))
+        self.release_store()
+        self.assertTrue(wait_until(lambda: not w.passwords.running))
+        hold.unlink()
+        self.assertTrue(wait_until(lambda: not w._running() and not w.passwords.writing()))
+        self.assertFalse(w._closed)
+        self.assertFalse(w.failure_box.isHidden())
+
+    def test_close_requested_is_dropped_when_the_window_was_restored(self):
+        w = self.start_held_store()
+        w.close()
+        w.showNormal()
+        self.release_store()
+        self.assertTrue(wait_until(lambda: not w.passwords.writing()))
+        self.assertTrue(wait_until(lambda: not w.close_requested))
+        self.assertFalse(w._closed)
+
+    def test_repeated_close_logs_the_wait_once(self):
+        w = self.start_held_store()
+        w.close()
+        w.reject()
+        self.assertEqual(w.log_view.toPlainText().count("Waiting for the wallet"), 1)
 
     def release_store(self):
         (self.bin / "store_hold").unlink()
