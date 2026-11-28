@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt
+    from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import (
         QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
@@ -31,7 +31,7 @@ try:
     )
 except ImportError:
     try:
-        from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt
+        from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, Qt, QTimer
         from PyQt6.QtGui import QIcon
         from PyQt6.QtWidgets import (
             QApplication, QCheckBox, QDialog, QFileDialog, QFormLayout, QFrame, QGroupBox,
@@ -44,8 +44,13 @@ except ImportError:
 
 APP_NAME = "rdp-launcher"
 
-# Bounded reconnect (ADR-0003): forced in the session .rdp, and the retry-cap log hint below
-RECONNECT_MAX_RETRIES = 5
+# Broker reconnect (ADR-0009): FreeRDP auto-reconnect is off; the launcher repeats the Connect
+BROKER_RECONNECT_ATTEMPTS = 3
+BROKER_RECONNECT_DELAY_MS = 5000
+# client_auto_reconnect_ex logs it at INFO when the transport drops, even with auto-reconnect off
+NETWORK_DROP = "[client_auto_reconnect_ex]: Network disconnect!"
+# Exits of an attempt that still finds no network: server unreachable, transport failed
+NETWORK_FAILURES = (139, 140, 141, 147)
 
 # sdl-freerdp3 3.33.1 exit codes (client/SDL/SDL3/sdl_utils.hpp, sdl::error::EXIT_CODE) that
 # deserve an explanation. 131 is the catch-all for every unmapped error (licensing, server
@@ -70,7 +75,7 @@ EXIT_HINTS = {
     135: "Account locked: contact IT.",
     143: "TLS handshake failed or the server certificate changed. If the change is "
          "expected, delete its file in ~/.config/freerdp/server/ and reconnect.",
-    147: "Connection dropped during startup: unstable network or incompatible TLS.",
+    147: "Connection dropped: unstable network or incompatible TLS.",
 }
 # Endings sdl-freerdp3 itself does not treat as errors (sdl_client_cleanup in
 # client/SDL/SDL3/sdl_context.cpp): disconnect, logoff, logoff by user, connection cancelled
@@ -90,12 +95,8 @@ LOG_HINTS = {
     "[CommandLineParseArgumentsA]: Failed at index":
         "FreeRDP could not parse an argument: check \"Extra arguments\".",
 }
-# Logged before each reconnect attempt; running out of retries is only logged at DEBUG level, so
-# the retry-cap hint applies only when the last such line of the attempt is the last retry
-RECONNECT_MARKER = "Attempting reconnect ("
-RETRY_CAP_MARKER = f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECONNECT_MAX_RETRIES})"
-RETRY_CAP_HINT = (f"automatic reconnection used its last of {RECONNECT_MAX_RETRIES} attempts: "
-                  "check network and VPN, then connect again.")
+BROKER_RECONNECT_FAILED = (f"Connection lost: {BROKER_RECONNECT_ATTEMPTS} automatic reconnections "
+                           "failed. Check network and VPN, then connect again.")
 # Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
 # (or V2) when a Windows user session logs on; its function tag is required, and malformed data
 # such as `<INVALID DATA>` does not match
@@ -135,9 +136,9 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
     overrides = {
         # With value 0 FreeRDP skips certificate verification entirely
         "authentication level": "i:2",
-        # Bounded reconnect (ADR-0003): on, at most 5 attempts (~25 s)
-        "autoreconnection enabled": "i:1",
-        "autoreconnect max retries": f"i:{RECONNECT_MAX_RETRIES}",
+        # FreeRDP would reconnect to the target server, which only accepts sessions through the
+        # broker: the launcher reconnects instead (ADR-0009)
+        "autoreconnection enabled": "i:0",
         "screen mode id": f"i:{2 if fullscreen else 1}",
         "redirectclipboard": f"i:{int(clipboard)}",
     }
@@ -168,9 +169,9 @@ def logon_confirmed(line: str, key: tuple[str, str]) -> bool:
 class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
-    Keeps the first line of each log-hint marker, the last [ERROR] line, and the last
-    reconnect line, and whether a Logon confirmation for logon_key was seen; a partial trailing
-    line waits in a carry buffer for the next read.
+    Keeps the first line of each log-hint marker and the last [ERROR] line, and whether a Logon
+    confirmation for logon_key and a network drop were seen; a partial trailing line waits in a
+    carry buffer for the next read.
     """
 
     def __init__(self):
@@ -182,7 +183,7 @@ class AttemptDigest:
         self.carry = ""
         self.hint_lines: dict[str, str] = {}
         self.last_error = ""
-        self.last_reconnect = ""
+        self.network_drop = False
 
     def feed(self, chunk: str) -> list[str]:
         """Add a read of output; returns the log-hint markers seen for the first time."""
@@ -200,32 +201,41 @@ class AttemptDigest:
         self.hint_lines |= dict.fromkeys(new, line)
         if "[ERROR]" in line:
             self.last_error = line
-        if RECONNECT_MARKER in line:
-            self.last_reconnect = line
+        if NETWORK_DROP in line:
+            self.network_drop = True
         if self.logon_key and logon_confirmed(line, self.logon_key):
             self.logon_confirmed = True
         return new
 
     def text(self) -> str:
-        return "\n".join(line for line in (*self.hint_lines.values(), self.last_error, self.last_reconnect)
-                         if line)
+        return "\n".join(line for line in (*self.hint_lines.values(), self.last_error) if line)
 
 
-def failure_message(exit_code: int, crashed: bool, output: str) -> str | None:
-    """Inline message for a finished attempt (exit code or signal, its output); None if it did not fail."""
+def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False) -> str | None:
+    """Inline message for a finished attempt (exit code or signal, its output); None if it did not
+    fail. lost: the attempt ended a broker reconnect series that ran out of attempts (ADR-0009),
+    which leads the message even after a clean exit."""
+    lead = [BROKER_RECONNECT_FAILED] if lost else []
     if not crashed and exit_code in CLEAN_EXITS:
-        return None
+        return "\n".join(lead) or None
     hints = [EXIT_HINTS[exit_code]] if not crashed and exit_code in EXIT_HINTS else []
     hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)]
-    reconnects = [line for line in output.splitlines() if RECONNECT_MARKER in line]
-    if reconnects and RETRY_CAP_MARKER in reconnects[-1]:
-        hints.append(RETRY_CAP_HINT)
     hints = [hint[0].upper() + hint[1:] for hint in hints]
     if hints:
-        return "\n".join(hints)
+        return "\n".join(lead + hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
     errors = [line.strip() for line in output.splitlines() if "[ERROR]" in line]
-    return "\n".join([f"{what}: see the log", *errors[-1:]])
+    return "\n".join([*lead, f"{what}: see the log", *errors[-1:]])
+
+
+def network_lost(exit_code: int, crashed: bool, digest: AttemptDigest, attempts: int) -> bool:
+    """True when a finished attempt lost the network (ADR-0009): a session with a Logon
+    confirmation dropped, or a broker reconnect (attempts made so far in the series) found no network."""
+    if crashed or password_unusable(exit_code):
+        return False
+    if digest.logon_confirmed:
+        return digest.network_drop
+    return attempts > 0 and (digest.network_drop or exit_code in NETWORK_FAILURES)
 
 
 def password_unusable(exit_code: int) -> bool:
@@ -298,9 +308,7 @@ class PasswordStore:
         self._start_next()
 
     def _start_next(self):
-        if self.running:
-            return
-        if not self.queue:
+        if self.running or not self.queue:
             return
         args, done, stdin = self.queue.pop(0)
         self.current = args
@@ -364,6 +372,14 @@ class RdpLauncher(QDialog):
         self.session_password: str | None = None
         self._closed = False  # a lookup that ends after the window closed must not launch
         self.launch_cancelled = False  # a close was refused while a lookup may be pending: do not launch
+        # Broker reconnect (ADR-0009): what Connect launched, password included, kept until the
+        # series ends; the attempts made in the current series; the wait before the next one
+        self.reconnect: tuple[Path, str, str, tuple[str, str] | None, str] | None = None
+        self.reconnect_attempts = 0
+        self.reconnect_timer = QTimer(self)
+        self.reconnect_timer.setSingleShot(True)
+        self.reconnect_timer.setInterval(BROKER_RECONNECT_DELAY_MS)
+        self.reconnect_timer.timeout.connect(self._reconnect)
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -403,7 +419,7 @@ class RdpLauncher(QDialog):
         self.pass_edit = QLineEdit()
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.domain_edit = QLineEdit()
-        self.domain_edit.setPlaceholderText("e.g. GRAPHIMECCGROUP")
+        self.domain_edit.setPlaceholderText("e.g. CONTOSO")
         cred_layout.addRow("Server:", self.host_label)
         cred_layout.addRow("Username:", self.user_edit)
         cred_layout.addRow("Password:", self.pass_edit)
@@ -449,7 +465,7 @@ class RdpLauncher(QDialog):
         self.disconnect_btn = QPushButton("Disconnect")
         self.disconnect_btn.setAutoDefault(False)
         self.disconnect_btn.setEnabled(False)
-        self.disconnect_btn.clicked.connect(lambda: self.process.terminate())
+        self.disconnect_btn.clicked.connect(self._disconnect)
         quit_btn = QPushButton("Close")
         quit_btn.clicked.connect(self.close)
         btn_layout.addWidget(self.disconnect_btn)
@@ -512,7 +528,7 @@ class RdpLauncher(QDialog):
             self.user_edit.setText(p["username"])
         if p.get("domain") and not self.domain_edit.text():
             self.domain_edit.setText(p["domain"])
-        # Suggest the domain from an FQDN (GM-CB01.GRAPHIMECCGROUP.IT -> GRAPHIMECCGROUP)
+        # Suggest the domain from an FQDN (HOST.CONTOSO.COM -> CONTOSO)
         name = host.partition(":")[0]
         if (not self.domain_edit.text() and name.count(".") >= 2
                 and not name.replace(".", "").isdigit()):
@@ -538,6 +554,47 @@ class RdpLauncher(QDialog):
     def _set_running(self, running: bool):
         self.connect_btn.setEnabled(not running)
         self.disconnect_btn.setEnabled(running)
+        self.disconnect_btn.setText("Disconnect")
+
+    def _disconnect(self):
+        # Ends the series too: the session the user leaves must not come back
+        self._end_reconnect("Automatic reconnection stopped.")
+        if self._running():
+            self.process.terminate()
+
+    def _end_reconnect(self, note: str = ""):
+        """End the broker reconnect series, if any, and drop the password it kept; note is
+        logged only when the series was waiting for its next attempt."""
+        if note and self.reconnect_timer.isActive():
+            self._log(note)
+            self.failure_box.hide()
+        self.reconnect_timer.stop()
+        self.reconnect = None
+        self.reconnect_attempts = 0
+        if not self._running():
+            self._set_running(False)
+
+    def _schedule_reconnect(self):
+        self.reconnect_attempts += 1
+        text = (f"Connection lost. Reconnecting through the broker ({self.reconnect_attempts} of "
+                f"{BROKER_RECONNECT_ATTEMPTS}) in {BROKER_RECONNECT_DELAY_MS // 1000} s…")
+        self._log(text)
+        self.disconnect_btn.setEnabled(True)
+        self.disconnect_btn.setText("Stop")
+        self.reconnect_timer.start()
+        self._show_failure(text)
+
+    def _show_failure(self, text: str):
+        """Inline message, with the launcher window brought back in front of the session."""
+        self.failure_label.setText(text)
+        self.failure_box.show()
+        self.showNormal()
+        self.raise_()
+
+    def _reconnect(self):
+        # Every path that drops self.reconnect also stops the timer, and the timer starts only
+        # after the attempt finished
+        self._launch(*self.reconnect, typed=False)
 
     def _session_overrides(self) -> dict[str, str]:
         return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
@@ -554,6 +611,9 @@ class RdpLauncher(QDialog):
             # With multitransport the RDS broker sends RDSTLS credentials that the
             # target server rejects: the Windows login screen appears
             "-multitransport",
+            # The connection dialog stays open ~15 s after an error, which delays every broker
+            # reconnect; the launcher's inline message explains failures instead (ADR-0009)
+            "-sdl-connection-dialog",
         ]
         if self.scale_spin.value() != 100:
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
@@ -563,16 +623,16 @@ class RdpLauncher(QDialog):
         if self._running():
             return
         self.launch_cancelled = False
+        self._end_reconnect("Automatic reconnection replaced by Connect.")
         rdp_file = Path(self.file_edit.text())
-        if not self.file_edit.text() or not rdp_file.is_file():
+        if not rdp_file.is_file():
             QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
             return
-        if not self.user_edit.text().strip():
+        user = self.user_edit.text().strip()
+        if not user:
             QMessageBox.warning(self, "Missing value", "Enter the username.")
             self.user_edit.setFocus()
             return
-
-        user = self.user_edit.text().strip()
         domain = self.domain_edit.text().strip()
         key = account_key(user, domain)
         remember = self.remember_chk.isChecked()
@@ -624,6 +684,7 @@ class RdpLauncher(QDialog):
             args = self._build_args(self.session_rdp, user, domain, password)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
+            self._end_reconnect()
             self._cleanup()
             return
 
@@ -639,10 +700,12 @@ class RdpLauncher(QDialog):
         s.setValue("extra_args", self.extra_edit.text())
         s.setValue("remember_password", self.remember_chk.isChecked())
         self.session_key = key
+        self.reconnect = (rdp_file, user, domain, key, password)
         # A password that came from the wallet is not written back
         self.session_password = password if typed and key else None
 
-        self.digest.reset(key)
+        # The Logon confirmation is watched for every account: it also starts a broker reconnect
+        self.digest.reset(account_key(user, domain))
         self.failure_box.hide()
         self._log(f"Starting {Path(self.freerdp).name} → {self.host_label.text()} …")
         self._log("  args: " + " ".join(
@@ -696,17 +759,25 @@ class RdpLauncher(QDialog):
             if self.session_key:
                 self.passwords.clear(self.session_key)
             self.pass_edit.clear()
-        if message := failure_message(exit_code, crashed, self.digest.text()):
-            self.failure_label.setText(message)
-            self.failure_box.show()
-            self.showNormal()
-            self.raise_()
+        if self.digest.logon_confirmed:
+            self.reconnect_attempts = 0  # the session was up: a later drop starts a new series
+        lost = bool(self.reconnect) and network_lost(exit_code, crashed, self.digest,
+                                                     self.reconnect_attempts)
+        if lost and self.reconnect_attempts < BROKER_RECONNECT_ATTEMPTS:
+            self._cleanup()
+            self._schedule_reconnect()
+            return
+        message = failure_message(exit_code, crashed, self.digest.text(), lost)
+        self._end_reconnect()
+        if message:
+            self._show_failure(message)
             self.activateWindow()
         self._cleanup()
 
     def _process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._log(f"Unable to start {self.freerdp}: {self.process.errorString()}")
+            self._end_reconnect()
             self._cleanup()
 
     def _cleanup(self):
@@ -727,9 +798,11 @@ class RdpLauncher(QDialog):
         elif self.passwords.writing():
             self._log("Waiting for the wallet to finish before closing…")
             self.launch_cancelled = True  # a lookup queued behind the write must not launch a session
+            self._end_reconnect()  # nor a broker reconnect waiting for its turn
             event.ignore()
             self.showMinimized()
         else:
+            self._end_reconnect()
             self._closed = True
 
     def reject(self):

@@ -19,7 +19,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: lifetime ends in `_cleanup`, on normal exit, signal, or failed start.
 
 ## Session overrides
-- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, auto-reconnect (on, max 5 retries), screen mode, clipboard, and drive/media redirection when disabled.
+- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, FreeRDP auto-reconnect (off, ADR-0009), screen mode, clipboard, and drive/media redirection when disabled.
 - Boundary: are .rdp keys, not FreeRDP command-line flags (those are built in `_build_args`).
 - Resolved ambiguity: when a source key and an override collide, the override wins and the source line is dropped.
 
@@ -27,6 +27,12 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Definition: the RDS Connection Broker is the host in `full address`; it redirects the client to the target server (the session host). Redirect targets appear in the FreeRDP log as `TargetNetAddresses[n]`.
 - Boundary: the broker and the target server negotiate security separately; a fix for one does not imply the other.
 - Resolved ambiguity: "server" alone in docs and tickets means the target server; say "broker" explicitly when meaning the redirecting host.
+
+## Broker reconnect
+- Definition: the launcher repeating the Connect on its own after a network drop: FreeRDP starts again from the same source .rdp with the account and password captured at Connect, so the broker hands back the disconnected session (ADR-0009). At most 3 attempts, 5 s apart, form one series.
+- Boundary: is the launcher's, not FreeRDP's auto-reconnect (off in the session overrides, because it goes straight to the target server); a drop counts only after a Logon confirmation and with FreeRDP's `Network disconnect!` line.
+- Avoid: "auto-reconnect" for this (that name is FreeRDP's own mechanism).
+- Resolved ambiguity: the Disconnect button reads "Stop" while a series waits; it, a manual Connect, or closing the window ends the series.
 
 ## Hint
 - Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`). A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.

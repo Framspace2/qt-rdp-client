@@ -1,6 +1,6 @@
 # ADR-0003: Force a bounded reconnect; the escape stays inside the client
 
-- Status: accepted (decision recorded; implementation pending; hands-on verification moved into delivery acceptance criteria, see [#11](https://github.com/Framspace2/qt-rdp-client/issues/11))
+- Status: decision 1 superseded by [ADR-0009](0009-broker-reconnect-by-the-launcher.md) (FreeRDP auto-reconnect never succeeds behind the broker); decision 2 accepted
 - Date: 2026-11-27
 - Decision ticket: [#3](https://github.com/Framspace2/qt-rdp-client/issues/3)
 

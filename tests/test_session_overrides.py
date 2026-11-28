@@ -1,6 +1,5 @@
 """Session overrides: what the launcher forces into the session .rdp (stdlib unittest, headless)."""
 
-import importlib.util
 import os
 import stat
 import tempfile
@@ -8,12 +7,7 @@ import unittest
 from itertools import product
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-SCRIPT = Path(__file__).resolve().parent.parent / "rdp-launcher.py"
-spec = importlib.util.spec_from_file_location("rdp_launcher", SCRIPT)
-launcher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(launcher)
+from support import launcher
 
 
 class SessionOverridesTest(unittest.TestCase):
@@ -21,8 +15,8 @@ class SessionOverridesTest(unittest.TestCase):
         for states in product([False, True], repeat=4):
             with self.subTest(states=states):
                 overrides = launcher.session_overrides(*states)
-                self.assertEqual(overrides["autoreconnection enabled"], "i:1")
-                self.assertEqual(overrides["autoreconnect max retries"], "i:5")
+                # FreeRDP auto-reconnect is off: the launcher reconnects through the broker (ADR-0009)
+                self.assertEqual(overrides["autoreconnection enabled"], "i:0")
                 self.assertEqual(overrides["authentication level"], "i:2")
 
 
@@ -38,10 +32,10 @@ class SessionRdpTest(unittest.TestCase):
         self.source = self.tmp / "source.rdp"
         self.source.write_text(
             "full address:s:host.invalid\n"
-            "autoreconnection enabled:i:0\n"
+            "autoreconnection enabled:i:1\n"
             "authentication level:i:0\n"
             "autoreconnect max retries:i:20\n"
-            " AutoReconnection Enabled :i:0\n",
+            " AutoReconnection Enabled :i:1\n",
             encoding="utf-8")
         self.session = launcher.write_session_rdp(self.source, launcher.session_overrides(True, True, True, True))
 
@@ -51,10 +45,11 @@ class SessionRdpTest(unittest.TestCase):
         def with_key(key: str) -> list[str]:
             return [l for l in lines if l.split(":", 1)[0].strip().lower() == key]
 
-        self.assertEqual(with_key("autoreconnection enabled"), ["autoreconnection enabled:i:1"])
-        self.assertEqual(with_key("autoreconnect max retries"), ["autoreconnect max retries:i:5"])
+        self.assertEqual(with_key("autoreconnection enabled"), ["autoreconnection enabled:i:0"])
         self.assertEqual(with_key("authentication level"), ["authentication level:i:2"])
         self.assertIn("full address:s:host.invalid", lines)
+        # Not an override any more: the source value passes through (moot with auto-reconnect off)
+        self.assertEqual(with_key("autoreconnect max retries"), ["autoreconnect max retries:i:20"])
 
     def test_session_file_mode_is_0600(self):
         self.assertEqual(stat.S_IMODE(self.session.stat().st_mode), 0o600)
