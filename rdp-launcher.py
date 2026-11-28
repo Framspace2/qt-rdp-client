@@ -261,7 +261,6 @@ class PasswordStore:
         self.running: set[QProcess] = set()
         self.queue: list[tuple[list[str], object, bytes]] = []
         self.current: list[str] | None = None
-        self.on_idle = None  # called when the queue drains
 
     @staticmethod
     def _attributes(key: tuple[str, str]) -> list[str]:
@@ -302,8 +301,6 @@ class PasswordStore:
         if self.running:
             return
         if not self.queue:
-            if self.on_idle:
-                self.on_idle()
             return
         args, done, stdin = self.queue.pop(0)
         self.current = args
@@ -361,13 +358,12 @@ class RdpLauncher(QDialog):
         self.digest = AttemptDigest()
         self.freerdp = find_freerdp()
         self.passwords = PasswordStore(self, self._log)
-        self.passwords.on_idle = self._wallet_idle
-        self.close_requested = False  # a close was ignored for pending wallet writes
         # Account of the running session, captured at Connect (the fields may change meanwhile),
         # and the typed password to save on a Logon confirmation; both dropped in _cleanup
         self.session_key: tuple[str, str] | None = None
         self.session_password: str | None = None
         self._closed = False  # a lookup that ends after the window closed must not launch
+        self.launch_cancelled = False  # a close was refused while a lookup may be pending: do not launch
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -566,7 +562,7 @@ class RdpLauncher(QDialog):
     def _connect(self):
         if self._running():
             return
-        self.close_requested = False  # A new Connect cancels a close requested while wallet writes were pending
+        self.launch_cancelled = False
         rdp_file = Path(self.file_edit.text())
         if not self.file_edit.text() or not rdp_file.is_file():
             QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
@@ -608,7 +604,7 @@ class RdpLauncher(QDialog):
     def _lookup_done(self, rdp_file: Path, user: str, domain: str, key: tuple[str, str],
                      saved: str | None):
         self._set_lookup_pending(False)
-        if self._closed:
+        if self._closed or self.launch_cancelled:
             return
         if saved is None:
             self._log("No saved password for this account.")
@@ -726,9 +722,8 @@ class RdpLauncher(QDialog):
             event.ignore()
             self.showMinimized()
         elif self.passwords.writing():
-            if not self.close_requested:
-                self._log("Waiting for the wallet to finish before closing…")
-            self.close_requested = True
+            self._log("Waiting for the wallet to finish before closing…")
+            self.launch_cancelled = True  # a lookup queued behind the write must not launch a session
             event.ignore()
             self.showMinimized()
         else:
@@ -737,12 +732,6 @@ class RdpLauncher(QDialog):
     def reject(self):
         # Esc is a close: closeEvent holds the close rules (nothing reads the dialog result)
         self.close()
-
-    def _wallet_idle(self):
-        if self.close_requested and not self._running() and not self.passwords.writing():
-            # Window state is not consulted: Wayland reports no minimized state
-            self.close_requested = False
-            self.close()
 
     def _log(self, message: str):
         self.log_view.appendPlainText(message)
