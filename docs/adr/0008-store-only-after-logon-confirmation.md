@@ -24,7 +24,7 @@ Other FreeRDP-based clients (Remmina `rco_on_connect`, KRDC `RdpSession::State::
 - An account whose logged-on name differs from the typed one (a UPN whose prefix is not the account name) is not saved.
 - The rule depends on FreeRDP's log wording; a change there fails safe (nothing stored).
 - A user-set `WLOG_PREFIX` (or a FreeRDP change to the log prefix) stops the match and nothing is stored (fails safe).
-- Wallet operations run one at a time: a store waiting on an unanswered unlock prompt delays later lookups and closing the window until the prompt is answered or cancelled.
+- Wallet operations run one at a time: a store waiting on an unanswered unlock prompt delays later lookups, and closing the window is refused (it minimizes and logs a line) until the write ends; the captain closes again afterwards.
 
 ## Rejected alternatives
 

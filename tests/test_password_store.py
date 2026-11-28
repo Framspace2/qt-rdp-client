@@ -378,26 +378,45 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual((store["argv"][0], clear["argv"][0]), ("store", "clear"))
         self.assertGreaterEqual(clear["start"], store["end"])
 
-    def test_close_is_ignored_while_wallet_writes_are_pending(self):
-        w = self.start_held_store()
-        w.close()
+    def assert_close_refused_until_write_ends(self, w, attempt):
+        attempt()
         self.assertFalse(w._closed)
+        self.assertTrue(w.isMinimized())
         self.assertIn("Waiting for the wallet to finish before closing…",
                       w.log_view.toPlainText())
         self.release_store()
         self.assertTrue(wait_until(lambda: not w.passwords.writing()))
         self.assertEqual(self.ops(), ["store"])
-        self.assertTrue(wait_until(lambda: w._closed))
+        self.assertFalse(w._closed)  # the window never closes on its own
+        attempt()
+        self.assertTrue(w._closed)
 
-    def test_escape_is_ignored_while_wallet_writes_are_pending_then_closes(self):
+    def test_close_is_ignored_while_wallet_writes_are_pending(self):
         w = self.start_held_store()
-        w.reject()
+        self.assert_close_refused_until_write_ends(w, w.close)
+
+    def test_escape_is_ignored_while_wallet_writes_are_pending(self):
+        w = self.start_held_store()
+        self.assert_close_refused_until_write_ends(w, w.reject)
+
+    def test_close_during_lookup_behind_a_held_store_cancels_the_launch(self):
+        w = self.start_held_store()
+        (self.bin / "freerdp_args").unlink(missing_ok=True)  # forget the first session's arguments
+        self.behave(lookup_stdout=SAVED)
+        w.pass_edit.setText("")
+        w.remember_chk.setChecked(True)
+        w._connect()  # the lookup queues behind the held store
+        self.assertFalse(w.connect_btn.isEnabled())
+        w.close()
         self.assertFalse(w._closed)
-        self.assertIn("Waiting for the wallet to finish before closing…",
-                      w.log_view.toPlainText())
         self.release_store()
-        self.assertTrue(wait_until(lambda: w._closed))
-        self.assertEqual(self.ops(), ["store"])
+        self.assertTrue(wait_until(lambda: not w.passwords.running and not w.passwords.writing()))
+        self.assertIsNone(self.freerdp_password())
+        self.assertFalse(w._running())
+        self.assertTrue(w.connect_btn.isEnabled())
+        self.assertFalse(w._closed)
+        w.close()
+        self.assertTrue(w._closed)
 
     def start_held_store(self, freerdp_exit: str = "0"):
         """Connect so that the store is running (held by the fake secret-tool) after the session ended."""
@@ -417,25 +436,6 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.window.reject()
         self.assertTrue(self.window._closed)
 
-    def test_close_requested_is_cancelled_by_a_new_connect(self):
-        w = self.start_held_store()
-        w.close()
-        self.assertTrue(w.close_requested)
-        (self.bin / "freerdp_exit").write_text("0")
-        (self.bin / "freerdp_output").write_text("[]")
-        hold = self.bin / "freerdp_hold"
-        hold.write_text("")
-        self.addCleanup(hold.unlink, missing_ok=True)
-        w.pass_edit.setText(PASSWORD)
-        w._connect()
-        self.assertTrue(wait_until(lambda: w._running()))
-        self.release_store()
-        self.assertTrue(wait_until(lambda: not w.passwords.running))
-        hold.unlink()
-        self.assertTrue(wait_until(lambda: not w._running() and not w.passwords.writing()))
-        self.assertFalse(w.close_requested)
-        self.assertFalse(w._closed)
-
     def test_escape_during_a_running_session_minimizes_and_keeps_it(self):
         (self.bin / "freerdp_exit").write_text("0")
         (self.bin / "freerdp_output").write_text("[]")
@@ -447,19 +447,13 @@ class SavedPasswordWiringTest(FakeToolsTest):
         w._connect()
         self.assertTrue(wait_until(lambda: w._running()))
         w.reject()
+        self.assertTrue(w.isMinimized())
         self.assertTrue(w._running())
         self.assertFalse(w._closed)
-        self.assertFalse(w.close_requested)
         self.assertNotIn("wallet", w.log_view.toPlainText())
         hold.unlink()
         self.assertTrue(wait_until(lambda: not w._running()))
         self.assertFalse(w._closed)
-
-    def test_repeated_close_logs_the_wait_once(self):
-        w = self.start_held_store()
-        w.close()
-        w.reject()
-        self.assertEqual(w.log_view.toPlainText().count("Waiting for the wallet"), 1)
 
     def release_store(self):
         (self.bin / "store_hold").unlink()
