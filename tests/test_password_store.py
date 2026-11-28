@@ -28,15 +28,19 @@ PASSWORD = "S3cret pw\\x"
 SAVED = "saved-Pw!"
 
 # Records argv, environment and stdin of each call as a JSON line; behavior.json sets the
-# lookup output, its delay and the exit code
+# lookup output, the lookup and store delays and the exit code
 FAKE_SECRET_TOOL = f"""#!{sys.executable}
 import json, os, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 behavior = json.loads((here / "behavior.json").read_text())
 stdin = sys.stdin.buffer.read().decode()
+start = time.time()
+if sys.argv[1] == "store":
+    time.sleep(behavior.get("store_delay", 0))
 with open(here / "calls.jsonl", "a") as log:
-    log.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ), "stdin": stdin}}) + "\\n")
+    log.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ), "stdin": stdin,
+                          "start": start, "end": time.time()}}) + "\\n")
 if sys.argv[1] == "lookup":
     time.sleep(behavior.get("lookup_delay", 0))
     sys.stdout.write(behavior.get("lookup_stdout", ""))
@@ -123,10 +127,16 @@ class LogonConfirmedTest(unittest.TestCase):
             ("Logon Info V3 [CONTOSO\\first.last [3]]", key, False),
             ("Connected to CONTOSO\\first.last", key, False),
             ("", key, False),
+            # A full line is taken as is: the function tag is required
+            ("[12:00:00:000] [1234:5678] [ERROR][com.freerdp.core] - [x]: Logon Info V2 [CONTOSO\\first.last [3]]",
+             key, False),
         ]
         for line, account, expected in table:
             with self.subTest(line=line, account=account):
-                self.assertIs(launcher.logon_confirmed(LOG_PREFIX + line, account), expected)
+                full = line if line.startswith("[") else LOG_PREFIX + line
+                self.assertIs(launcher.logon_confirmed(full, account), expected)
+        # Without any tag the bare text is no confirmation either
+        self.assertFalse(launcher.logon_confirmed("Logon Info V2 [CONTOSO\\first.last [3]]", key))
 
 
 class FakeToolsTest(unittest.TestCase):
@@ -134,6 +144,10 @@ class FakeToolsTest(unittest.TestCase):
 
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
+        # Settings persist in the shared XDG_CONFIG_HOME: start each test from none
+        settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
+        settings.clear()
+        settings.sync()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.bin = Path(tmp.name)
@@ -147,9 +161,11 @@ class FakeToolsTest(unittest.TestCase):
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{saved_path}"
         self.addCleanup(os.environ.__setitem__, "PATH", saved_path)
 
-    def behave(self, lookup_stdout: str = "", exit_code: int = 0, lookup_delay: float = 0):
+    def behave(self, lookup_stdout: str = "", exit_code: int = 0, lookup_delay: float = 0,
+               store_delay: float = 0):
         (self.bin / "behavior.json").write_text(json.dumps(
-            {"lookup_stdout": lookup_stdout, "exit": exit_code, "lookup_delay": lookup_delay}))
+            {"lookup_stdout": lookup_stdout, "exit": exit_code, "lookup_delay": lookup_delay,
+             "store_delay": store_delay}))
 
     def calls(self) -> list[dict]:
         log = self.bin / "calls.jsonl"
@@ -336,6 +352,35 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual(self.ops(), ["store", "clear"])
         [store, _clear] = self.calls()
         self.assertEqual(store["stdin"], PASSWORD)
+
+    def test_slow_store_then_rejected_exit_clears_only_after_store_ended(self):
+        # The store is still running when FreeRDP exits with 134: the clear must wait for it
+        self.behave(store_delay=0.5)
+        self.connect(PASSWORD, remember=True, freerdp_exit="134", output=(LOGON_LINE,))
+        [store, clear] = self.calls()
+        self.assertEqual((store["argv"][0], clear["argv"][0]), ("store", "clear"))
+        self.assertGreaterEqual(clear["start"], store["end"])
+
+    def test_close_is_ignored_while_wallet_writes_are_pending(self):
+        self.behave(store_delay=0.5)
+        w = self.window
+        (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
+        w.remember_chk.setChecked(True)
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w.passwords.writing() and not w._running()))
+        w.close()
+        self.assertFalse(w._closed)
+        self.assertTrue(wait_until(lambda: not w.passwords.writing()))
+        self.assertEqual(self.ops(), ["store"])
+        w.close()
+        self.assertTrue(w._closed)
+
+    def test_session_environment_is_dropped_after_the_session(self):
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.window.process.processEnvironment().toStringList(), [])
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.freerdp_password(), PASSWORD)
 
     def test_no_logon_confirmation_stores_nothing(self):
         for code in ("0", "2", "11", "145", "131", "132"):
