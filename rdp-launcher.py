@@ -607,7 +607,7 @@ class RdpLauncher(QDialog):
         if self._closed:
             return
         if self.launch_cancelled:
-            self._log("Connect cancelled: the window was closed while the wallet was busy.")
+            self._log("Connect cancelled: a close was requested while the wallet was busy.")
             return
         if saved is None:
             self._log("No saved password for this account.")
