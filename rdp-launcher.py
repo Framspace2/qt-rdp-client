@@ -566,6 +566,7 @@ class RdpLauncher(QDialog):
     def _connect(self):
         if self._running():
             return
+        self.close_requested = False  # a new attempt cancels an earlier close
         rdp_file = Path(self.file_edit.text())
         if not self.file_edit.text() or not rdp_file.is_file():
             QMessageBox.warning(self, "Missing file", "Select a valid .rdp file first.")
@@ -725,7 +726,8 @@ class RdpLauncher(QDialog):
             event.ignore()
             self.showMinimized()
         elif self.passwords.writing():
-            self._log("Waiting for the wallet to finish before closing…")
+            if not self.close_requested:
+                self._log("Waiting for the wallet to finish before closing…")
             self.close_requested = True
             event.ignore()
             self.showMinimized()
@@ -733,16 +735,16 @@ class RdpLauncher(QDialog):
             self._closed = True
 
     def reject(self):
-        # Esc follows the close rules instead of hiding the window under a running session or write
-        if self._running() or self.passwords.writing():
-            self.close()
-        else:
-            super().reject()
+        # Esc is a close: closeEvent holds the close rules (nothing reads the dialog result)
+        self.close()
 
     def _wallet_idle(self):
         if self.close_requested and not self._running() and not self.passwords.writing():
+            # Restored in the meantime: the user changed their mind
+            minimized = self.isMinimized()
             self.close_requested = False
-            self.close()
+            if minimized:
+                self.close()
 
     def _log(self, message: str):
         self.log_view.appendPlainText(message)
