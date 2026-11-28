@@ -14,6 +14,11 @@ DROP = ("[10:00:00:003] [1:2] [INFO][com.freerdp.client.common] - "
 LOGON = ("[10:00:00:002] [1:2] [INFO][com.freerdp.client.common] - "
          "[client_common_save_session_info]: Logon Info V2 [CONTOSO\\first.last [3]]")
 CERT_NEW = "[10:00:00:004] [1:2] [INFO][com.freerdp.crypto] - [tls]: No certificate stored, automatically accepting."
+SSL_ONLY = ("[10:00:00:001] [1:2] [WARN][com.freerdp.core.nego] - [nego_process_negotiation_failure]: "
+            "Error: SSL_NOT_ALLOWED_BY_SERVER")
+TLS_147 = "Connection dropped: unstable network or incompatible TLS."
+WEAK_CHANNEL = ("The target server only accepts standard RDP security (weak channel): "
+                "this can only be fixed on the server side.")
 
 
 class FailureMessageTest(unittest.TestCase):
@@ -72,32 +77,69 @@ class FailureMessageTest(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertEqual(launcher.failure_message(code, False, output, lost=True), expected)
 
+    def test_dropped_series_is_only_the_lead(self):
+        # The weak-channel note fires on every session to that host, and the lead already says
+        # the connection was lost
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{DROP}\n", lost=True),
+                         launcher.BROKER_RECONNECT_FAILED)
+
+    def test_lost_series_keeps_other_hints_without_weak_channel_note(self):
+        self.assertEqual(launcher.failure_message(141, False, f"{SSL_ONLY}\n", lost=True),
+                         f"{launcher.BROKER_RECONNECT_FAILED}\n"
+                         "Server unreachable: check network, VPN, and host name.")
+
+    def test_drop_after_logon_says_so(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{LOGON}\n", logged_on=True),
+                         "Session dropped after logon: the network connection was lost.")
+
+    def test_drop_before_logon_keeps_todays_hints(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{DROP}\n"),
+                         f"{TLS_147}\n{WEAK_CHANNEL}")
+
 
 class AttemptDigestTest(unittest.TestCase):
     def test_lines_split_across_reads_are_detected(self):
         digest = launcher.AttemptDigest()
-        self.assertEqual(digest.feed(f"{INFO}\n{CERT_NEW[:30]}"), [])
-        self.assertEqual(digest.feed(f"{CERT_NEW[30:]}\n{ERR_1[:20]}"),
+        self.assertEqual(digest.feed(f"{INFO}\n{CERT_NEW[:30]}", "stdout"), [])
+        self.assertEqual(digest.feed(f"{CERT_NEW[30:]}\n", "stdout"),
                          ["No certificate stored, automatically accepting"])
-        self.assertEqual(digest.feed(f"{ERR_1[20:]}\n"), [])
+        self.assertEqual(digest.feed(ERR_1[:20], "stderr"), [])
+        self.assertEqual(digest.feed(f"{ERR_1[20:]}\n", "stderr"), [])
         self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1}")
+
+    def test_stdout_line_cut_by_stderr_lines_is_detected(self):
+        # FreeRDP writes INFO to block-buffered stdout and ERROR to unbuffered stderr: a stdout
+        # line can be cut at a flush with whole stderr lines arriving between the halves
+        for line, seen in [(LOGON, lambda d: d.logon_confirmed), (DROP, lambda d: d.network_drop)]:
+            with self.subTest(line=line):
+                digest = launcher.AttemptDigest()
+                digest.reset(("contoso", "first.last"))
+                digest.feed(f"{INFO}\n{line[:40]}", "stdout")
+                digest.feed(f"{ERR_1}\n", "stderr")
+                digest.feed(f"{line[40:]}\n", "stdout")
+                self.assertTrue(seen(digest))
+                self.assertEqual(digest.text(), ERR_1)
 
     def test_partial_trailing_line_taken_at_finish(self):
         digest = launcher.AttemptDigest()
-        digest.feed(f"{INFO}\n{ERR_2}")
-        self.assertEqual(digest.text(), "")
+        digest.reset(("contoso", "first.last"))
+        digest.feed(f"{INFO}\n{LOGON}", "stdout")
+        digest.feed(f"{CERT_NEW}\n{ERR_2}", "stderr")
+        self.assertEqual((digest.text(), digest.logon_confirmed), (CERT_NEW, False))
         self.assertEqual(digest.finish(), [])
-        self.assertEqual(digest.text(), ERR_2)
+        self.assertEqual((digest.text(), digest.logon_confirmed), (f"{CERT_NEW}\n{ERR_2}", True))
+        self.assertEqual(digest.finish(), [])
 
     def test_marker_reported_once(self):
         digest = launcher.AttemptDigest()
-        self.assertEqual(digest.feed(f"{CERT_NEW}\n"), ["No certificate stored, automatically accepting"])
-        self.assertEqual(digest.feed(f"{CERT_NEW}\n"), [])
+        self.assertEqual(digest.feed(f"{CERT_NEW}\n", "stdout"), ["No certificate stored, automatically accepting"])
+        self.assertEqual(digest.feed(f"{CERT_NEW}\n", "stderr"), [])
 
     def test_bounded_for_many_lines(self):
         digest = launcher.AttemptDigest()
         for i in range(10000):
-            digest.feed(f"{INFO}\n{CERT_NEW}\n{ERR_1} #{i}\n{DROP}\n")
+            digest.feed(f"{INFO}\n{CERT_NEW}\n{DROP}\n", "stdout")
+            digest.feed(f"{ERR_1} #{i}\n", "stderr")
         self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1} #9999")
         self.assertTrue(digest.network_drop)
 
@@ -108,7 +150,7 @@ class NetworkLostTest(unittest.TestCase):
     def digest(self, *lines: str) -> "launcher.AttemptDigest":
         digest = launcher.AttemptDigest()
         digest.reset(self.KEY)
-        digest.feed("".join(f"{line}\n" for line in lines))
+        digest.feed("".join(f"{line}\n" for line in lines), "stdout")
         return digest
 
     def test_table(self):
@@ -171,7 +213,7 @@ class FailureBoxSmokeTest(unittest.TestCase):
         w = self.window
         self.assertTrue(w.failure_box.isHidden())
 
-        w.digest.feed(f"{ERR_1}\n")
+        w.digest.feed(f"{ERR_1}\n", "stderr")
         w._process_finished(131, launcher.QProcess.ExitStatus.NormalExit)
         self.assertFalse(w.failure_box.isHidden())
         self.assertEqual(w.failure_label.text(), f"Session failed (code 131): see the log\n{ERR_1}")
@@ -181,7 +223,7 @@ class FailureBoxSmokeTest(unittest.TestCase):
         w.pass_edit.setText("secret")
         w._connect()
         self.assertTrue(w.failure_box.isHidden())
-        self.assertEqual((w.digest.text(), w.digest.carry), ("", ""))
+        self.assertEqual((w.digest.text(), w.digest.finish(), w.digest.text()), ("", [], ""))
         self.assertTrue(w.process.waitForFinished(5000))
         self.assertTrue(w.failure_box.isHidden())
 
