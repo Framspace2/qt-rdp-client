@@ -78,6 +78,8 @@ EXIT_HINTS = {
          "expected, delete its file in ~/.config/freerdp/server/ and reconnect.",
     147: "Connection dropped: unstable network or incompatible TLS.",
 }
+# Exit 147 once the Logon confirmation was seen: the session was up, so TLS is not the cause
+DROPPED_AFTER_LOGON = "Session dropped after logon: the network connection was lost."
 # Endings sdl-freerdp3 itself does not treat as errors (sdl_client_cleanup in
 # client/SDL/SDL3/sdl_context.cpp): disconnect, logoff, logoff by user, connection cancelled
 CLEAN_EXITS = (0, 1, 2, 11, 145)
@@ -172,9 +174,13 @@ class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
     Keeps the first line of each log-hint marker and the last [ERROR] line, and whether a Logon
-    confirmation for logon_key and a network drop were seen; a partial trailing line waits in a
-    carry buffer for the next read.
+    confirmation for logon_key and a network drop were seen. FreeRDP writes INFO and below to
+    stdout (block-buffered on a pipe) and WARN and above to stderr (unbuffered), so a stdout line
+    can be cut at a flush with stderr lines in between: each channel keeps its partial trailing
+    line in its own carry buffer until its next read.
     """
+
+    CHANNELS = ("stdout", "stderr")
 
     def __init__(self):
         self.reset()
@@ -182,20 +188,23 @@ class AttemptDigest:
     def reset(self, logon_key: tuple[str, str] | None = None):
         self.logon_key = logon_key
         self.logon_confirmed = False
-        self.carry = ""
+        self.carry = dict.fromkeys(self.CHANNELS, "")
         self.hint_lines: dict[str, str] = {}
         self.last_error = ""
         self.network_drop = False
 
-    def feed(self, chunk: str) -> list[str]:
-        """Add a read of output; returns the log-hint markers seen for the first time."""
-        *lines, self.carry = (self.carry + chunk).split("\n")
+    def feed(self, chunk: str, channel: str) -> list[str]:
+        """Add a read of one output channel (one of CHANNELS); returns the log-hint markers seen
+        for the first time."""
+        *lines, self.carry[channel] = (self.carry[channel] + chunk).split("\n")
         return [marker for line in lines for marker in self._take(line)]
 
     def finish(self) -> list[str]:
-        """Take the partial trailing line as complete (the process ended); returns new markers."""
-        line, self.carry = self.carry, ""
-        return self._take(line) if line else []
+        """Take every channel's partial trailing line as complete (the process ended); returns
+        new markers."""
+        lines = [line for line in self.carry.values() if line]
+        self.carry = dict.fromkeys(self.CHANNELS, "")
+        return [marker for line in lines for marker in self._take(line)]
 
     def _take(self, line: str) -> list[str]:
         line = line.strip()
@@ -213,17 +222,27 @@ class AttemptDigest:
         return "\n".join(line for line in (*self.hint_lines.values(), self.last_error) if line)
 
 
-def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False) -> str | None:
+def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
+                    logged_on: bool = False) -> str | None:
     """Inline message for a finished attempt (exit code or signal, its output); None if it did not
     fail. lost: the attempt ended a broker reconnect series that ran out of attempts (ADR-0009),
-    which leads the message even after a clean exit."""
+    which leads the message even after a clean exit. logged_on: the attempt had a Logon
+    confirmation. After logon (lost or logged_on) the weak-channel note is left out, since it
+    fires on successful sessions too, and exit 147 says the session dropped (logged_on) or
+    nothing beyond the lead (lost) instead of its startup hint; other hints are unchanged."""
     lead = [BROKER_RECONNECT_FAILED] if lost else []
     if not crashed and exit_code in CLEAN_EXITS:
         return "\n".join(lead) or None
-    hints = [EXIT_HINTS[exit_code]] if not crashed and exit_code in EXIT_HINTS else []
-    hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)]
+    after_logon = lost or logged_on
+    dropped = not crashed and exit_code == 147 and after_logon
+    if dropped:
+        hints = [] if lost else [DROPPED_AFTER_LOGON]
+    else:
+        hints = [EXIT_HINTS[exit_code]] if not crashed and exit_code in EXIT_HINTS else []
+    hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)
+              if not (after_logon and marker == "SSL_NOT_ALLOWED_BY_SERVER")]
     hints = [hint[0].upper() + hint[1:] for hint in hints]
-    if hints:
+    if hints or dropped:
         return "\n".join(lead + hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
     errors = [line.strip() for line in output.splitlines() if "[ERROR]" in line]
@@ -398,8 +417,10 @@ class RdpLauncher(QDialog):
         self.reconnect_timer.timeout.connect(self._reconnect)
 
         self.process = QProcess(self)
-        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        # Separate channels: a merged stdout line could be cut by stderr lines (AttemptDigest)
+        self.process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         self.process.readyReadStandardOutput.connect(self._read_output)
+        self.process.readyReadStandardError.connect(self._read_output)
         self.process.finished.connect(self._process_finished)
         self.process.errorOccurred.connect(self._process_error)
 
@@ -763,12 +784,14 @@ class RdpLauncher(QDialog):
         self.pass_edit.clear()
 
     def _read_output(self):
-        raw = bytes(self.process.readAllStandardOutput()).decode(errors="replace")
-        new_markers = self.digest.feed(raw)
-        text = raw.strip()
-        if text:
-            self._log(text)
-        self._log_notes(new_markers)
+        for channel, read in (("stdout", self.process.readAllStandardOutput),
+                              ("stderr", self.process.readAllStandardError)):
+            raw = bytes(read()).decode(errors="replace")
+            new_markers = self.digest.feed(raw, channel)
+            text = raw.strip()
+            if text:
+                self._log(text)
+            self._log_notes(new_markers)
         self._store_if_confirmed()
 
     def _store_if_confirmed(self):
@@ -787,6 +810,7 @@ class RdpLauncher(QDialog):
             self._log(f"NOTE: {LOG_HINTS[marker]}")
 
     def _process_finished(self, exit_code: int, status):
+        self._read_output()  # output still buffered on either channel belongs to this attempt
         self._log_notes(self.digest.finish())
         self._store_if_confirmed()
         crashed = status != QProcess.ExitStatus.NormalExit
@@ -809,7 +833,8 @@ class RdpLauncher(QDialog):
             self._cleanup()
             self._schedule_reconnect()
             return
-        message = failure_message(exit_code, crashed, self.digest.text(), lost)
+        message = failure_message(exit_code, crashed, self.digest.text(), lost,
+                                  logged_on=self.digest.logon_confirmed)
         self._end_reconnect()
         if message:
             self._show_failure(message)
