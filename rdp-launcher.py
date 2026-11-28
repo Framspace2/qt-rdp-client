@@ -261,6 +261,7 @@ class PasswordStore:
         self.running: set[QProcess] = set()
         self.queue: list[tuple[list[str], object, bytes]] = []
         self.current: list[str] | None = None
+        self.on_idle = None  # called when the queue drains
 
     @staticmethod
     def _attributes(key: tuple[str, str]) -> list[str]:
@@ -298,7 +299,11 @@ class PasswordStore:
         self._start_next()
 
     def _start_next(self):
-        if self.running or not self.queue:
+        if self.running:
+            return
+        if not self.queue:
+            if self.on_idle:
+                self.on_idle()
             return
         args, done, stdin = self.queue.pop(0)
         self.current = args
@@ -312,8 +317,10 @@ class PasswordStore:
             self.current = None
             out = bytes(proc.readAllStandardOutput()) if ok else b""
             proc.deleteLater()
-            done(ok, out)
-            self._start_next()
+            try:
+                done(ok, out)
+            finally:
+                self._start_next()
 
         proc.finished.connect(lambda code, status: end(
             status == QProcess.ExitStatus.NormalExit and code == 0))
@@ -354,6 +361,8 @@ class RdpLauncher(QDialog):
         self.digest = AttemptDigest()
         self.freerdp = find_freerdp()
         self.passwords = PasswordStore(self, self._log)
+        self.passwords.on_idle = self._wallet_idle
+        self.close_requested = False  # a close was ignored for pending wallet writes
         # Account of the running session, captured at Connect (the fields may change meanwhile),
         # and the typed password to save on a Logon confirmation; both dropped in _cleanup
         self.session_key: tuple[str, str] | None = None
@@ -706,17 +715,34 @@ class RdpLauncher(QDialog):
             self.session_rdp = None
         self.session_key = None
         self.session_password = None
-        # The environment holds FREERDP_ARGS, so the password: do not keep it in memory
+        # The environment holds FREERDP_ARGS, so the password: do not keep a reference to it after the session
         self.process.setProcessEnvironment(QProcessEnvironment())
         self._set_running(False)
 
     def closeEvent(self, event):
         # Closing the window would end the session or drop a pending store/clear: minimize instead
-        if self._running() or self.passwords.writing():
+        if self._running():
+            event.ignore()
+            self.showMinimized()
+        elif self.passwords.writing():
+            self._log("Waiting for the wallet to finish before closing…")
+            self.close_requested = True
             event.ignore()
             self.showMinimized()
         else:
             self._closed = True
+
+    def reject(self):
+        # Esc follows the close rules instead of hiding the window under a running session or write
+        if self._running() or self.passwords.writing():
+            self.close()
+        else:
+            super().reject()
+
+    def _wallet_idle(self):
+        if self.close_requested and not self._running() and not self.passwords.writing():
+            self.close_requested = False
+            self.close()
 
     def _log(self, message: str):
         self.log_view.appendPlainText(message)

@@ -38,6 +38,8 @@ stdin = sys.stdin.buffer.read().decode()
 start = time.time()
 if sys.argv[1] == "store":
     time.sleep(behavior.get("store_delay", 0))
+    while (here / "store_hold").exists():  # keeps the store running until the test releases it
+        time.sleep(0.01)
 with open(here / "calls.jsonl", "a") as log:
     log.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ), "stdin": stdin,
                           "start": start, "end": time.time()}}) + "\\n")
@@ -354,27 +356,60 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual(store["stdin"], PASSWORD)
 
     def test_slow_store_then_rejected_exit_clears_only_after_store_ended(self):
-        # The store is still running when FreeRDP exits with 134: the clear must wait for it
-        self.behave(store_delay=0.5)
-        self.connect(PASSWORD, remember=True, freerdp_exit="134", output=(LOGON_LINE,))
+        # The store is still held when FreeRDP exits with 134: the clear must wait for it
+        w = self.window
+        hold = self.bin / "store_hold"
+        hold.write_text("")
+        self.addCleanup(hold.unlink, missing_ok=True)
+        (self.bin / "freerdp_exit").write_text("134")
+        (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
+        w.remember_chk.setChecked(True)
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and w.passwords.writing()))
+        self.assertEqual(self.ops(), [])  # the held store has not logged yet, the clear is queued
+        hold.unlink()
+        self.assertTrue(wait_until(lambda: not w.passwords.running and not w.passwords.writing()))
         [store, clear] = self.calls()
         self.assertEqual((store["argv"][0], clear["argv"][0]), ("store", "clear"))
         self.assertGreaterEqual(clear["start"], store["end"])
 
     def test_close_is_ignored_while_wallet_writes_are_pending(self):
-        self.behave(store_delay=0.5)
+        w = self.start_held_store()
+        w.close()
+        self.assertFalse(w._closed)
+        self.assertIn("Waiting for the wallet to finish before closing…",
+                      w.log_view.toPlainText())
+        self.release_store()
+        self.assertTrue(wait_until(lambda: not w.passwords.writing()))
+        self.assertEqual(self.ops(), ["store"])
+        self.assertTrue(wait_until(lambda: w._closed))
+
+    def test_escape_is_ignored_while_wallet_writes_are_pending_then_closes(self):
+        w = self.start_held_store()
+        w.reject()
+        self.assertFalse(w._closed)
+        self.assertIn("Waiting for the wallet to finish before closing…",
+                      w.log_view.toPlainText())
+        self.release_store()
+        self.assertTrue(wait_until(lambda: w._closed))
+        self.assertEqual(self.ops(), ["store"])
+
+    def start_held_store(self):
+        """Connect so that the store is running (held by the fake secret-tool) after the session ended."""
+        hold = self.bin / "store_hold"
+        hold.write_text("")
+        self.addCleanup(hold.unlink, missing_ok=True)
         w = self.window
         (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
         w.remember_chk.setChecked(True)
         w.pass_edit.setText(PASSWORD)
         w._connect()
         self.assertTrue(wait_until(lambda: w.passwords.writing() and not w._running()))
-        w.close()
-        self.assertFalse(w._closed)
-        self.assertTrue(wait_until(lambda: not w.passwords.writing()))
-        self.assertEqual(self.ops(), ["store"])
-        w.close()
-        self.assertTrue(w._closed)
+        return w
+
+    def release_store(self):
+        (self.bin / "store_hold").unlink()
 
     def test_session_environment_is_dropped_after_the_session(self):
         self.connect(PASSWORD, remember=False)
