@@ -44,6 +44,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Boundary: belongs to an account, not to a host or a source .rdp; it is written only after the server accepts it and deleted when the server rejects it.
 - Avoid: "cached credentials" (suggests FreeRDP or Windows caching).
 - Resolved ambiguity: `user@domain.tld` is an account with an empty domain, not the same account as `DOMAIN\user`.
+- Indicator: a non-secret QSettings flag per account (`saved_password/<account>`, #24) shows the Password placeholder; it is a hint only, never proof that the wallet holds the entry.
 
 ## Logon confirmation
 - Definition: a line from FreeRDP's `client_common_save_session_info` (tag required), `Logon Info V1` or `Logon Info V2`, whose username matches the account used at Connect (ADR-0008).

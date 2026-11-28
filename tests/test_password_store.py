@@ -560,6 +560,86 @@ class SavedPasswordWiringTest(LauncherWindowTest):
         self.assert_password_never_on_argv_or_env(PASSWORD)
 
 
+class SavedPasswordFlagTest(LauncherWindowTest):
+    """The non-secret flag behind the Password placeholder (#24): set by a successful store,
+    removed by a successful clear or an empty lookup; the wallet is not read before Connect."""
+
+    PLACEHOLDER = "Saved password — leave empty to use it"
+
+    def reopen(self):
+        """A new launcher window on the same (isolated) QSettings: a restart."""
+        w = launcher.RdpLauncher(str(self.bin / "source.rdp"))
+        self.addCleanup(w.deleteLater)
+        return w
+
+    def store_typed_password(self):
+        self.connect(PASSWORD, remember=True, output=(LOGON_LINE,))
+        self.assertEqual(self.ops(), ["store"])
+
+    def assert_log_has_no_password(self, w):
+        for password in (PASSWORD, SAVED):
+            self.assertNotIn(password, w.log_view.toPlainText())
+
+    def test_successful_store_shows_the_placeholder_after_a_restart_for_that_account_only(self):
+        self.store_typed_password()
+        self.assertIn("Password saved for contoso\\first.last.", self.window.log_view.toPlainText())
+        self.assert_log_has_no_password(self.window)
+        w = self.reopen()
+        self.assertEqual(self.ops(), ["store"])  # constructing the window reads no wallet
+        self.assertEqual(w.user_edit.text(), "CONTOSO\\First.Last")
+        self.assertTrue(w.remember_chk.isChecked())
+        self.assertEqual(w.pass_edit.placeholderText(), self.PLACEHOLDER)
+        w.user_edit.setText("someone.else")
+        self.assertEqual(w.pass_edit.placeholderText(), "")
+        w.user_edit.setText("First.Last")
+        w.domain_edit.setText("Contoso")
+        self.assertEqual(w.pass_edit.placeholderText(), self.PLACEHOLDER)
+        w.remember_chk.setChecked(False)
+        self.assertEqual(w.pass_edit.placeholderText(), "")
+        w.remember_chk.setChecked(True)
+        self.assertEqual(w.pass_edit.placeholderText(), self.PLACEHOLDER)
+        self.assertEqual(self.ops(), ["store"])
+
+    def test_failed_store_sets_no_flag(self):
+        self.behave(exit_code=1)
+        self.store_typed_password()
+        self.assertNotIn("Password saved", self.window.log_view.toPlainText())
+        self.assertEqual(self.window.pass_edit.placeholderText(), "")
+        self.assertEqual(self.reopen().pass_edit.placeholderText(), "")
+
+    def test_rejected_or_expired_exit_removes_the_flag(self):
+        for code in ("134", "148"):
+            with self.subTest(code=code):
+                (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                self.behave()
+                self.store_typed_password()
+                self.assertEqual(self.window.pass_edit.placeholderText(), self.PLACEHOLDER)
+                self.behave(lookup_stdout=SAVED)
+                self.connect("", remember=True, freerdp_exit=code)
+                self.assertEqual(self.ops(), ["store", "lookup", "clear"])
+                self.assertIn("Using the saved password.", self.window.log_view.toPlainText())
+                self.assert_log_has_no_password(self.window)
+                self.assertEqual(self.window.pass_edit.placeholderText(), "")
+                self.assertEqual(self.reopen().pass_edit.placeholderText(), "")
+
+    def test_unticked_connect_removes_the_flag(self):
+        self.store_typed_password()
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.ops(), ["store", "clear"])
+        self.window.remember_chk.setChecked(True)
+        self.assertEqual(self.window.pass_edit.placeholderText(), "")
+        self.assertEqual(self.reopen().pass_edit.placeholderText(), "")
+
+    def test_lookup_returning_nothing_removes_the_flag(self):
+        self.store_typed_password()
+        self.behave(exit_code=1)
+        self.connect("", remember=True)
+        self.assertEqual(self.ops(), ["store", "lookup"])
+        self.assertNotIn("Using the saved password.", self.window.log_view.toPlainText())
+        self.assertEqual(self.window.pass_edit.placeholderText(), "")
+        self.assertEqual(self.reopen().pass_edit.placeholderText(), "")
+
+
 DROP_LINE = ("[12:00:01:000] [1234:5678] [INFO][com.freerdp.client.common] - "
              "[client_auto_reconnect_ex]: Network disconnect!\n")
 
