@@ -1,36 +1,18 @@
 """Failure message: exit code or signal + attempt output -> inline message text (stdlib unittest, headless)."""
 
-import importlib.util
-import os
 import tempfile
 import unittest
 from pathlib import Path
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-# The smoke test writes QSettings and a session .rdp: keep both away from the real
-# config and runtime dirs even outside check.sh
-_config = tempfile.TemporaryDirectory()
-os.environ["XDG_CONFIG_HOME"] = _config.name
-_runtime = tempfile.TemporaryDirectory()
-os.chmod(_runtime.name, 0o700)
-os.environ["XDG_RUNTIME_DIR"] = _runtime.name
-
-SCRIPT = Path(__file__).resolve().parent.parent / "rdp-launcher.py"
-spec = importlib.util.spec_from_file_location("rdp_launcher", SCRIPT)
-launcher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(launcher)
+from support import launcher
 
 ERR_1 = "[10:00:00:001] [1:2] [ERROR][com.freerdp.core] - [nego_connect]: Failed to connect"
 ERR_2 = "[10:00:00:002] [1:2] [ERROR][com.freerdp.core] - [abortConnect]: ERRCONNECT_CONNECT_CANCELLED"
 INFO = "[10:00:00:000] [1:2] [INFO][com.freerdp.client.common] - [x]: hello"
-RETRY_LAST = ("[10:00:00:003] [1:2] [INFO][com.freerdp.client.common] - "
-              "[client_auto_reconnect_do]: Attempting reconnect (4 of 5)")
-RETRY_EARLY = ("[10:00:00:003] [1:2] [INFO][com.freerdp.client.common] - "
-               "[client_auto_reconnect_do]: Attempting reconnect (3 of 5)")
-RETRY_RESTART = ("[10:00:00:005] [1:2] [INFO][com.freerdp.client.common] - "
-                 "[client_auto_reconnect_do]: Attempting reconnect (0 of 5)")
-RETRY_NEXT = ("[10:00:00:006] [1:2] [INFO][com.freerdp.client.common] - "
-              "[client_auto_reconnect_do]: Attempting reconnect (1 of 5)")
+DROP = ("[10:00:00:003] [1:2] [INFO][com.freerdp.client.common] - "
+        "[client_auto_reconnect_ex]: Network disconnect!")
+LOGON = ("[10:00:00:002] [1:2] [INFO][com.freerdp.client.common] - "
+         "[client_common_save_session_info]: Logon Info V2 [CONTOSO\\first.last [3]]")
 CERT_NEW = "[10:00:00:004] [1:2] [INFO][com.freerdp.crypto] - [tls]: No certificate stored, automatically accepting."
 
 
@@ -76,21 +58,19 @@ class FailureMessageTest(unittest.TestCase):
         self.assertEqual(launcher.failure_message(15, True, ""),
                          "Session terminated by signal 15: see the log")
 
-    def test_retry_cap_reached(self):
-        self.assertEqual(
-            launcher.failure_message(141, False, f"{RETRY_EARLY}\n{RETRY_LAST}\n{ERR_1}\n"),
-            "Server unreachable: check network, VPN, and host name.\n"
-            "Automatic reconnection used its last of 5 attempts: check network and VPN, "
-            "then connect again.")
+    def test_147_hint(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{DROP}\n"),
+                         "Connection dropped: unstable network or incompatible TLS.")
 
-    def test_retry_cap_superseded_by_later_reconnect_cycle(self):
-        self.assertEqual(
-            launcher.failure_message(131, False, f"{RETRY_LAST}\n{RETRY_RESTART}\n{RETRY_NEXT}\n{ERR_1}\n"),
-            f"Session failed (code 131): see the log\n{ERR_1}")
-
-    def test_retry_before_cap_is_not_a_hint(self):
-        self.assertEqual(launcher.failure_message(131, False, f"{RETRY_EARLY}\n{ERR_1}\n"),
-                         f"Session failed (code 131): see the log\n{ERR_1}")
+    def test_lost_series_leads_the_message(self):
+        failed = launcher.BROKER_RECONNECT_FAILED
+        for code, output, expected in [
+            (0, f"{DROP}\n", failed),  # a clean exit still failed the series
+            (141, "", f"{failed}\nServer unreachable: check network, VPN, and host name."),
+            (131, f"{DROP}\n{ERR_1}\n", f"{failed}\nSession failed (code 131): see the log\n{ERR_1}"),
+        ]:
+            with self.subTest(code=code):
+                self.assertEqual(launcher.failure_message(code, False, output, lost=True), expected)
 
 
 class AttemptDigestTest(unittest.TestCase):
@@ -117,18 +97,47 @@ class AttemptDigestTest(unittest.TestCase):
     def test_bounded_for_many_lines(self):
         digest = launcher.AttemptDigest()
         for i in range(10000):
-            digest.feed(f"{INFO}\n{CERT_NEW}\n{ERR_1} #{i}\n{RETRY_EARLY}\n")
-        self.assertEqual(digest.feed(f"{RETRY_LAST}\n"), [])  # no live note for the retry cap
-        self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1} #9999\n{RETRY_LAST}")
+            digest.feed(f"{INFO}\n{CERT_NEW}\n{ERR_1} #{i}\n{DROP}\n")
+        self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1} #9999")
+        self.assertTrue(digest.network_drop)
 
-    def test_digest_feeds_retry_cap_hint(self):
+
+class NetworkLostTest(unittest.TestCase):
+    KEY = ("contoso", "first.last")
+
+    def digest(self, *lines: str) -> "launcher.AttemptDigest":
         digest = launcher.AttemptDigest()
-        digest.feed(f"{RETRY_EARLY}\n{RETRY_LAST}\n{ERR_1}\n")
-        self.assertEqual(
-            launcher.failure_message(141, False, digest.text()),
-            "Server unreachable: check network, VPN, and host name.\n"
-            "Automatic reconnection used its last of 5 attempts: check network and VPN, "
-            "then connect again.")
+        digest.reset(self.KEY)
+        digest.feed("".join(f"{line}\n" for line in lines))
+        return digest
+
+    def test_table(self):
+        tagless = "[10:00:00:003] [1:2] [INFO][x] - [other]: Network disconnect!"
+        table = [
+            # (exit code, crashed, lines, attempts made in the series) -> network lost
+            ((147, False, (LOGON, DROP), 0), True),
+            ((0, False, (LOGON, DROP), 0), True),
+            ((147, False, (LOGON, DROP), 3), True),
+            ((147, False, (LOGON,), 0), False),
+            ((147, False, (LOGON, tagless), 0), False),
+            ((147, False, (DROP,), 0), False),
+            ((141, False, (), 0), False),
+            ((141, False, (), 1), True),
+            ((139, False, (), 2), True),
+            ((140, False, (), 1), True),
+            ((147, False, (), 1), True),
+            ((0, False, (DROP,), 1), True),
+            ((131, False, (), 1), False),
+            ((145, False, (), 1), False),
+            ((2, False, (), 1), False),
+            ((134, False, (LOGON, DROP), 0), False),
+            ((148, False, (DROP,), 1), False),
+            ((147, True, (LOGON, DROP), 0), False),
+            ((9, True, (), 1), False),
+        ]
+        for (code, crashed, lines, attempts), expected in table:
+            with self.subTest(code=code, crashed=crashed, lines=lines, attempts=attempts):
+                self.assertIs(launcher.network_lost(code, crashed, self.digest(*lines), attempts), expected)
 
 
 class PasswordUnusableTest(unittest.TestCase):

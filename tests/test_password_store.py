@@ -1,6 +1,5 @@
 """Account key and Password store: secret-tool and sdl-freerdp3 faked on PATH (stdlib unittest, headless)."""
 
-import importlib.util
 import json
 import os
 import sys
@@ -10,19 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-# The dialog writes QSettings and a session .rdp: keep both away from the real
-# config and runtime dirs even outside check.sh
-_config = tempfile.TemporaryDirectory()
-os.environ["XDG_CONFIG_HOME"] = _config.name
-_runtime = tempfile.TemporaryDirectory()
-os.chmod(_runtime.name, 0o700)
-os.environ["XDG_RUNTIME_DIR"] = _runtime.name
-
-SCRIPT = Path(__file__).resolve().parent.parent / "rdp-launcher.py"
-spec = importlib.util.spec_from_file_location("rdp_launcher", SCRIPT)
-launcher = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(launcher)
+from support import launcher
 
 PASSWORD = "S3cret pw\\x"
 SAVED = "saved-Pw!"
@@ -48,9 +35,11 @@ if sys.argv[1] == "lookup":
 sys.exit(behavior.get("exit", 0))
 """
 
-# Answers --version like FreeRDP 3; otherwise records FREERDP_ARGS, writes each chunk of the
-# JSON list in freerdp_output (flushed, with a pause between, so chunks arrive as separate reads)
-# and exits with the code in freerdp_exit ("kill" ends it by a signal)
+# Answers --version like FreeRDP 3; otherwise records FREERDP_ARGS (also appended to
+# freerdp_launches), writes each chunk of the JSON list in freerdp_output (flushed, with a pause
+# between, so chunks arrive as separate reads) and exits with the code in freerdp_exit ("kill" ends
+# it by a signal). When freerdp_runs holds a JSON list of {"output": [...], "exit": "N"}, each
+# launch takes the next entry instead (the last one repeats)
 FAKE_FREERDP = f"""#!{sys.executable}
 import json, os, signal, sys, time
 from pathlib import Path
@@ -59,13 +48,20 @@ if sys.argv[1:] == ["--version"]:
     print("This is FreeRDP version 3.33.1")
     sys.exit(0)
 (here / "freerdp_args").write_text(os.environ.get("FREERDP_ARGS", ""))
-for chunk in json.loads((here / "freerdp_output").read_text()):
+with open(here / "freerdp_launches", "a") as log:
+    log.write(json.dumps(os.environ.get("FREERDP_ARGS", "")) + "\\n")
+output = json.loads((here / "freerdp_output").read_text())
+code = (here / "freerdp_exit").read_text().strip()
+if (here / "freerdp_runs").exists():
+    runs = json.loads((here / "freerdp_runs").read_text())
+    output, code = runs[0]["output"], runs[0]["exit"]
+    (here / "freerdp_runs").write_text(json.dumps(runs[1:] or runs))
+for chunk in output:
     sys.stdout.write(chunk)
     sys.stdout.flush()
     time.sleep(0.2)
 while (here / "freerdp_hold").exists():  # keeps the session running until the test releases it
     time.sleep(0.01)
-code = (here / "freerdp_exit").read_text().strip()
 if code == "kill":
     os.kill(os.getpid(), signal.SIGKILL)
 sys.exit(int(code))
@@ -165,6 +161,13 @@ class FakeToolsTest(unittest.TestCase):
     def behave(self, lookup_stdout: str = "", exit_code: int = 0, lookup_delay: float = 0):
         (self.bin / "behavior.json").write_text(json.dumps(
             {"lookup_stdout": lookup_stdout, "exit": exit_code, "lookup_delay": lookup_delay}))
+
+    def hold(self, name: str) -> Path:
+        """Create a hold file the fake tool waits on (removed at cleanup if the test did not)."""
+        path = self.bin / name
+        path.write_text("")
+        self.addCleanup(path.unlink, missing_ok=True)
+        return path
 
     def calls(self) -> list[dict]:
         log = self.bin / "calls.jsonl"
@@ -269,8 +272,8 @@ class PasswordStoreTest(FakeToolsTest):
         self.assertEqual(len(self.logged), 2)
 
 
-class SavedPasswordWiringTest(FakeToolsTest):
-    """The real dialog: Connect, the session outcome, and the Saved password."""
+class LauncherWindowTest(FakeToolsTest):
+    """The real dialog with the fake tools: Connect and wait for the outcome."""
 
     def setUp(self):
         super().setUp()
@@ -317,6 +320,10 @@ class SavedPasswordWiringTest(FakeToolsTest):
     def freerdp_password(self) -> str | None:
         return self.freerdp_arg("/p:")
 
+
+class SavedPasswordWiringTest(LauncherWindowTest):
+    """The real dialog: Connect, the session outcome, and the Saved password."""
+
     def test_no_wallet_call_at_construction(self):
         self.assertEqual(self.calls(), [])
 
@@ -348,9 +355,7 @@ class SavedPasswordWiringTest(FakeToolsTest):
     def test_store_happens_when_the_line_is_seen(self):
         # The fake FreeRDP writes its output, then holds: the store must start before it exits
         w = self.window
-        hold = self.bin / "freerdp_hold"
-        hold.write_text("")
-        self.addCleanup(hold.unlink, missing_ok=True)
+        hold = self.hold("freerdp_hold")
         (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
         w.remember_chk.setChecked(True)
         w.pass_edit.setText(PASSWORD)
@@ -418,23 +423,20 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertTrue(w.connect_btn.isEnabled())
         self.assertFalse(w._closed)
         # A new Connect resets the cancellation and launches from the saved password
-        (self.bin / "freerdp_hold").write_text("")
-        self.addCleanup((self.bin / "freerdp_hold").unlink, missing_ok=True)
+        hold = self.hold("freerdp_hold")
         w.pass_edit.setText("")
         w.remember_chk.setChecked(True)
         w._connect()
         self.assertTrue(wait_until(lambda: w._running()))
         self.assertTrue(wait_until(lambda: self.freerdp_password() == SAVED))
-        (self.bin / "freerdp_hold").unlink()
+        hold.unlink()
         self.assertTrue(wait_until(lambda: not w._running()))
         w.close()
         self.assertTrue(w._closed)
 
     def start_held_store(self, freerdp_exit: str = "0"):
         """Connect so that the store is running (held by the fake secret-tool) after the session ended."""
-        hold = self.bin / "store_hold"
-        hold.write_text("")
-        self.addCleanup(hold.unlink, missing_ok=True)
+        self.hold("store_hold")
         w = self.window
         (self.bin / "freerdp_exit").write_text(freerdp_exit)
         (self.bin / "freerdp_output").write_text(json.dumps([LOGON_LINE]))
@@ -451,9 +453,7 @@ class SavedPasswordWiringTest(FakeToolsTest):
     def test_escape_during_a_running_session_minimizes_and_keeps_it(self):
         (self.bin / "freerdp_exit").write_text("0")
         (self.bin / "freerdp_output").write_text("[]")
-        hold = self.bin / "freerdp_hold"
-        hold.write_text("")
-        self.addCleanup(hold.unlink, missing_ok=True)
+        hold = self.hold("freerdp_hold")
         w = self.window
         w.pass_edit.setText(PASSWORD)
         w._connect()
@@ -558,6 +558,194 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertEqual(self.ops(), ["clear"])
         self.assertEqual(self.freerdp_password(), PASSWORD)
         self.assert_password_never_on_argv_or_env(PASSWORD)
+
+
+DROP_LINE = ("[12:00:01:000] [1234:5678] [INFO][com.freerdp.client.common] - "
+             "[client_auto_reconnect_ex]: Network disconnect!\n")
+
+
+class BrokerReconnectTest(LauncherWindowTest):
+    """ADR-0009: after a network drop the launcher repeats the Connect, at most 3 times."""
+
+    def setUp(self):
+        super().setUp()
+        self.window.reconnect_timer.setInterval(10)
+
+    def run_series(self, *runs: tuple[tuple[str, ...], str], password: str = PASSWORD,
+                   remember: bool = False):
+        """Connect; each launch takes the next (output, exit) run; wait until the series ends."""
+        self.set_runs(*runs)
+        w = self.window
+        w.remember_chk.setChecked(remember)
+        w.pass_edit.setText(password)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and not w.reconnect_timer.isActive()
+                                   and not w.passwords.running and w.reconnect is None))
+
+    def set_runs(self, *runs: tuple[tuple[str, ...], str]):
+        """Each launch of the fake FreeRDP takes the next (output, exit) run; the last repeats."""
+        (self.bin / "freerdp_runs").write_text(json.dumps(
+            [{"output": list(output), "exit": code} for output, code in runs]))
+
+    def start_waiting_series(self, *runs: tuple[tuple[str, ...], str], remember: bool = False):
+        """Connect and return once the series waits (60 s) for its first broker reconnect."""
+        w = self.window
+        w.reconnect_timer.setInterval(60_000)
+        self.set_runs(*runs)
+        w.remember_chk.setChecked(remember)
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w.reconnect_timer.isActive()))
+
+    def fire_reconnect_now(self):
+        self.window.reconnect_timer.setInterval(10)
+        self.window.reconnect_timer.start()
+
+    def launches(self) -> list[str]:
+        log = self.bin / "freerdp_launches"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def message(self) -> str | None:
+        w = self.window
+        return w.failure_label.text() if not w.failure_box.isHidden() else None
+
+    def test_drop_after_logon_reconnects_with_the_same_password(self):
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"), remember=True)
+        launches = self.launches()
+        self.assertEqual(len(launches), 2)
+        self.assertTrue(all(f"/p:{PASSWORD}" in args.split("\n") for args in launches))
+        self.assertEqual(self.ops(), ["store"])  # the broker reconnect does not store again
+        self.assertIsNone(self.message())
+        self.assertIn("Reconnecting through the broker (1 of 3)", self.window.log_view.toPlainText())
+        self.assertEqual(self.window.reconnect_attempts, 0)
+        self.assert_password_never_on_argv_or_env(PASSWORD)
+
+    def test_drop_before_logon_is_not_retried(self):
+        self.run_series(((DROP_LINE,), "147"))
+        self.assertEqual(len(self.launches()), 1)
+        self.assertEqual(self.message(), "Connection dropped: unstable network or incompatible TLS.")
+
+    def test_clean_end_after_logon_is_not_retried(self):
+        for code in ("0", "2", "11", "145", "131"):
+            with self.subTest(code=code):
+                (self.bin / "freerdp_launches").unlink(missing_ok=True)
+                self.run_series(((LOGON_LINE,), code))
+                self.assertEqual(len(self.launches()), 1)
+
+    def test_lasting_outage_gives_up_after_three_attempts(self):
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), "141"), ((), "147"), ((DROP_LINE,), "0"),
+                        ((LOGON_LINE,), "0"))
+        self.assertEqual(len(self.launches()), 4)
+        self.assertEqual(self.message(), launcher.BROKER_RECONNECT_FAILED)
+        self.assertTrue(self.window.connect_btn.isEnabled())
+        self.assertFalse(self.window.disconnect_btn.isEnabled())
+
+    def test_series_message_keeps_the_exit_hint(self):
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), "141"))
+        self.assertEqual(len(self.launches()), 4)
+        self.assertEqual(self.message(), launcher.BROKER_RECONNECT_FAILED + "\n"
+                         "Server unreachable: check network, VPN, and host name.")
+
+    def test_each_logged_on_session_starts_a_new_series(self):
+        drop = ((LOGON_LINE, DROP_LINE), "147")
+        self.run_series(drop, ((), "141"), ((), "141"), drop, ((), "141"), ((LOGON_LINE,), "0"))
+        self.assertEqual(len(self.launches()), 6)
+        self.assertIsNone(self.message())
+
+    def test_rejected_or_user_ended_attempt_ends_the_series(self):
+        for code in ("134", "145", "131", "kill"):
+            with self.subTest(code=code):
+                (self.bin / "freerdp_launches").unlink(missing_ok=True)
+                self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), code), ((LOGON_LINE,), "0"))
+                self.assertEqual(len(self.launches()), 2)
+
+    def test_stop_during_the_wait_ends_the_series(self):
+        w = self.window
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        self.assertEqual((w.disconnect_btn.text(), w.disconnect_btn.isEnabled()), ("Stop", True))
+        self.assertIn("(1 of 3)", self.message())
+        w.disconnect_btn.click()
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertIsNone(w.reconnect)
+        self.assertEqual((w.disconnect_btn.text(), w.disconnect_btn.isEnabled()), ("Disconnect", False))
+        self.assertIsNone(self.message())
+        self.assertIn("Automatic reconnection stopped.", w.log_view.toPlainText())
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_close_during_the_wait_ends_the_series(self):
+        w = self.window
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"))
+        w.close()
+        self.assertTrue(w._closed)
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertIsNone(w.reconnect)
+
+    def test_refused_close_during_the_wait_still_ends_the_series(self):
+        # The typed password is stored on the Logon confirmation; the held store refuses the close
+        w = self.window
+        hold = self.hold("store_hold")
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), remember=True)
+        self.assertTrue(wait_until(lambda: w.passwords.writing()))
+        w.close()
+        self.assertFalse(w._closed)
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertIsNone(w.reconnect)
+        hold.unlink()
+        self.assertTrue(wait_until(lambda: not w.passwords.running))
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_disconnect_during_a_reconnect_attempt_ends_the_series(self):
+        w = self.window
+        self.set_runs(((LOGON_LINE, DROP_LINE), "147"), ((), "147"))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w.reconnect_timer.isActive()))
+        self.hold("freerdp_hold")
+        self.assertTrue(wait_until(lambda: len(self.launches()) == 2 and w._running()))
+        w.disconnect_btn.click()
+        self.assertTrue(wait_until(lambda: not w._running()))
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertIsNone(w.reconnect)
+        self.assertEqual(len(self.launches()), 2)
+        # The series was not waiting: nothing to announce as stopped
+        self.assertNotIn("Automatic reconnection stopped.", w.log_view.toPlainText())
+
+    def test_manual_connect_during_the_wait_replaces_the_series(self):
+        w = self.window
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        w.pass_edit.setText("other pw")
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and len(self.launches()) == 2))
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertIn("/p:other pw", self.launches()[1].split("\n"))
+        self.assertEqual(w.reconnect_attempts, 0)
+        self.assertIn("Automatic reconnection replaced by Connect.", w.log_view.toPlainText())
+
+    def assert_series_ended_after_one_launch(self):
+        w = self.window
+        self.assertTrue(wait_until(lambda: w.reconnect is None))
+        self.assertFalse(w.reconnect_timer.isActive())
+        self.assertFalse(w._running())
+        self.assertIsNone(w.session_rdp)
+        self.assertEqual((w.disconnect_btn.text(), w.disconnect_btn.isEnabled()), ("Disconnect", False))
+        self.assertTrue(w.connect_btn.isEnabled())
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_unparsable_extra_arguments_at_a_reconnect_end_the_series(self):
+        # Options edited during the wait apply to the next attempt (ADR-0009), broken ones too
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        self.window.extra_edit.setText('"unclosed')
+        self.fire_reconnect_now()
+        self.assert_series_ended_after_one_launch()
+        self.assertEqual(len(self.warnings), 1)
+        self.assertIn("Unable to prepare the connection", self.warnings[0])
+
+    def test_freerdp_failing_to_start_at_a_reconnect_ends_the_series(self):
+        self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        self.window.freerdp = str(self.bin / "missing-freerdp")
+        self.fire_reconnect_now()
+        self.assert_series_ended_after_one_launch()
+        self.assertIn("Unable to start", self.window.log_view.toPlainText())
 
 
 if __name__ == "__main__":
