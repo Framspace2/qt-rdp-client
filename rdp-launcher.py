@@ -97,8 +97,9 @@ RETRY_CAP_MARKER = f"Attempting reconnect ({RECONNECT_MAX_RETRIES - 1} of {RECON
 RETRY_CAP_HINT = (f"automatic reconnection used its last of {RECONNECT_MAX_RETRIES} attempts: "
                   "check network and VPN, then connect again.")
 # Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
-# (or V2) when a Windows user session logs on; malformed data such as `<INVALID DATA>` does not match
-LOGON_INFO = re.compile(r"Logon Info V[12] \[(.*) \[\d+\]\]$")
+# (or V2) when a Windows user session logs on; its function tag is required, and malformed data
+# such as `<INVALID DATA>` does not match
+LOGON_INFO = re.compile(r"\[client_common_save_session_info\]: Logon Info V[12] \[(.*) \[\d+\]\]$")
 
 
 def find_freerdp() -> str | None:
@@ -247,6 +248,7 @@ class PasswordStore:
     """Saved passwords in the Secret Service through secret-tool (ADR-0005).
 
     Every call is asynchronous (QProcess signals): an unlock prompt never blocks the GUI.
+    Calls run one at a time in call order, so a clear never overtakes the store before it.
     The password travels only on secret-tool's stdin (store) or stdout (lookup).
     """
 
@@ -257,6 +259,8 @@ class PasswordStore:
         self.log = log
         # Running processes stay referenced here until they end, or Python would collect them
         self.running: set[QProcess] = set()
+        self.queue: list[tuple[list[str], object, bytes]] = []
+        self.current: list[str] | None = None
 
     @staticmethod
     def _attributes(key: tuple[str, str]) -> list[str]:
@@ -284,7 +288,20 @@ class PasswordStore:
                 self.log(f"WARNING: could not {what} the saved password ({self.program} failed).")
         return done
 
+    def writing(self) -> bool:
+        """True while a store or clear is running or queued (a lookup loses nothing when dropped)."""
+        pending = [args for args, _done, _stdin in self.queue] + [self.current]
+        return any(args and args[0] != "lookup" for args in pending)
+
     def _run(self, args: list[str], done, stdin: bytes = b""):
+        self.queue.append((args, done, stdin))
+        self._start_next()
+
+    def _start_next(self):
+        if self.running or not self.queue:
+            return
+        args, done, stdin = self.queue.pop(0)
+        self.current = args
         proc = QProcess(self.parent)
         self.running.add(proc)
 
@@ -292,9 +309,11 @@ class PasswordStore:
             if proc not in self.running:
                 return
             self.running.discard(proc)
+            self.current = None
             out = bytes(proc.readAllStandardOutput()) if ok else b""
             proc.deleteLater()
             done(ok, out)
+            self._start_next()
 
         proc.finished.connect(lambda code, status: end(
             status == QProcess.ExitStatus.NormalExit and code == 0))
@@ -687,11 +706,13 @@ class RdpLauncher(QDialog):
             self.session_rdp = None
         self.session_key = None
         self.session_password = None
+        # The environment holds FREERDP_ARGS, so the password: do not keep it in memory
+        self.process.setProcessEnvironment(QProcessEnvironment())
         self._set_running(False)
 
     def closeEvent(self, event):
-        # Closing the window would end the session: minimize it instead
-        if self._running():
+        # Closing the window would end the session or drop a pending store/clear: minimize instead
+        if self._running() or self.passwords.writing():
             event.ignore()
             self.showMinimized()
         else:

@@ -13,7 +13,7 @@ Other FreeRDP-based clients (Remmina `rco_on_connect`, KRDC `RdpSession::State::
 
 ## Decision
 
-1. A typed password is stored only when the attempt's output contains a Logon confirmation: a `Logon Info V1` or `Logon Info V2` line whose username matches the account used at Connect. The match is case-insensitive, the domain is not compared (the server reports the NetBIOS name, the launcher may hold another form), and for `user@domain.tld` the part before `@` is compared.
+1. A typed password is stored only when the attempt's output contains a Logon confirmation: a `Logon Info V1` or `Logon Info V2` line from `client_common_save_session_info` (its tag is required) whose username matches the account used at Connect. The match is case-insensitive, the domain is not compared (the server reports the NetBIOS name, the launcher may hold another form), and for `user@domain.tld` the part before `@` is compared.
 2. The store happens when the Logon confirmation is seen, not at session end. No exit code alone ever stores a password.
 3. Deleting is unchanged: a rejected (134/154/159) or expired (148/149/152) exit deletes the Saved password and clears the field; exit 132 deletes nothing (ADR-0007).
 
