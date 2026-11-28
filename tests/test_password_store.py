@@ -413,8 +413,20 @@ class SavedPasswordWiringTest(FakeToolsTest):
         self.assertTrue(wait_until(lambda: not w.passwords.running and not w.passwords.writing()))
         self.assertIsNone(self.freerdp_password())
         self.assertFalse(w._running())
+        self.assertIn("Connect cancelled: the window was closed while the wallet was busy.",
+                      w.log_view.toPlainText())
         self.assertTrue(w.connect_btn.isEnabled())
         self.assertFalse(w._closed)
+        # A new Connect resets the cancellation and launches from the saved password
+        (self.bin / "freerdp_hold").write_text("")
+        self.addCleanup((self.bin / "freerdp_hold").unlink, missing_ok=True)
+        w.pass_edit.setText("")
+        w.remember_chk.setChecked(True)
+        w._connect()
+        self.assertTrue(wait_until(lambda: w._running()))
+        self.assertTrue(wait_until(lambda: self.freerdp_password() == SAVED))
+        (self.bin / "freerdp_hold").unlink()
+        self.assertTrue(wait_until(lambda: not w._running()))
         w.close()
         self.assertTrue(w._closed)
 

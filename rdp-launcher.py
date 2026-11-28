@@ -604,7 +604,10 @@ class RdpLauncher(QDialog):
     def _lookup_done(self, rdp_file: Path, user: str, domain: str, key: tuple[str, str],
                      saved: str | None):
         self._set_lookup_pending(False)
-        if self._closed or self.launch_cancelled:
+        if self._closed:
+            return
+        if self.launch_cancelled:
+            self._log("Connect cancelled: the window was closed while the wallet was busy.")
             return
         if saved is None:
             self._log("No saved password for this account.")
