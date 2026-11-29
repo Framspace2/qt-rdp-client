@@ -19,7 +19,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: lifetime ends in `_cleanup`, on normal exit, signal, or failed start.
 
 ## Session overrides
-- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, FreeRDP auto-reconnect (off, ADR-0009), screen mode, clipboard, and drive/media redirection when disabled.
+- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, FreeRDP auto-reconnect (off, ADR-0009), screen mode, multiple monitors (`use multimon`), dynamic resolution (`dynamic resolution`), clipboard, and drive/media redirection when disabled.
 - Boundary: are .rdp keys, not FreeRDP command-line flags (those are built in `_build_args`).
 - Resolved ambiguity: when a source key and an override collide, the override wins and the source line is dropped.
 

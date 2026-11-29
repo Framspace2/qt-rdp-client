@@ -150,7 +150,7 @@ def parse_rdp_file(path: Path) -> dict[str, str]:
             for line in read_rdp_lines(path) if line.count(":") >= 2}
 
 
-def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bool,
+def session_overrides(*, fullscreen: bool, clipboard: bool, drives: bool, media: bool,
                       multimon: bool, dynamic: bool) -> dict[str, str]:
     """Keys of the .rdp that the GUI imposes, whatever the file says."""
     overrides = {
@@ -535,17 +535,17 @@ class RdpLauncher(QDialog):
         self.multimon_chk = QCheckBox("Use all monitors")
         self.dynamic_chk = QCheckBox("Dynamic resolution")
         self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
-        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.clipboard_chk, self.drives_chk,
-                    self.media_chk, self.cert_chk):
+        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.clipboard_chk,
+                    self.drives_chk, self.media_chk, self.cert_chk):
             opts_layout.addWidget(chk)
 
         scale_layout = QHBoxLayout()
         self.follow_display_chk = QCheckBox("Follow display scale")
-        self.follow_display_chk.toggled.connect(lambda follow: self.scale_spin.setEnabled(not follow))
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(100, 500)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
+        self.follow_display_chk.toggled.connect(self._sync_scale_enabled)
         scale_layout.addWidget(self.follow_display_chk)
         scale_layout.addWidget(QLabel("Fixed scale:"))
         scale_layout.addWidget(self.scale_spin)
@@ -601,13 +601,16 @@ class RdpLauncher(QDialog):
         layout.addWidget(self.log_view)
 
     # ------------------------------------------------------------- State
+    def _sync_scale_enabled(self):
+        self.scale_spin.setEnabled(not self.follow_display_chk.isChecked())
+
     def _restore_state(self, initial_file: str | None):
         s = self.settings
         self.user_edit.setText(s.value("last_user", ""))
         self.domain_edit.setText(s.value("last_domain", ""))
         self.scale_spin.setValue(s.value("scale", 120, type=int))
         self.follow_display_chk.setChecked(s.value("follow_display", True, type=bool))
-        self.scale_spin.setEnabled(not self.follow_display_chk.isChecked())
+        self._sync_scale_enabled()  # setChecked emits nothing when the value is unchanged
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
         self.remember_chk.setChecked(s.value("remember_password", False, type=bool))
@@ -719,9 +722,10 @@ class RdpLauncher(QDialog):
         self._launch(*self.reconnect, typed=False)
 
     def _session_overrides(self) -> dict[str, str]:
-        return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
-                                 self.drives_chk.isChecked(), self.media_chk.isChecked(),
-                                 self.multimon_chk.isChecked(), self.dynamic_chk.isChecked())
+        return session_overrides(fullscreen=self.fullscreen_chk.isChecked(),
+                                 clipboard=self.clipboard_chk.isChecked(),
+                                 drives=self.drives_chk.isChecked(), media=self.media_chk.isChecked(),
+                                 multimon=self.multimon_chk.isChecked(), dynamic=self.dynamic_chk.isChecked())
 
     def _build_args(self, rdp: Path, user: str, domain: str, password: str) -> list[str]:
         args = [str(rdp), f"/u:{user}"]
