@@ -35,9 +35,15 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: the Disconnect button reads "Stop" while a series waits; it, a manual Connect, or closing the window ends the series.
 
 ## Hint
-- Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`). A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
+- Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`); the UPN hint fires on the Connect account's form plus the attempt's outcome (a `user@domain` name, a broker redirect, a credentials exit; #36), because no log line identifies that failure. A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
 - Boundary: a hint explains; it never changes connection behavior.
 - Resolved ambiguity: each log hint is shown at most once per connection attempt (`AttemptDigest`).
+
+## Follow display
+- Definition: the scale setting that passes no `/scale-desktop`, so `sdl-freerdp3` gives each monitor the Windows scale of its Plasma scale; the default after #43 (map #36).
+- Boundary: is a per-monitor scale taken from Plasma; a fixed percentage forces one value onto every monitor.
+- Avoid: "100" or "100 %" for it (the old spin box used 100 to mean this).
+- Resolved ambiguity: on a monitor at 150 % in Plasma, Follow display gives the session 150 %, not 100 %.
 
 ## Saved password
 - Definition: a password the launcher stores in the Secret Service when "Remember password" is ticked, keyed by account `(domain, username)` lowercased (ADR-0004).
