@@ -630,6 +630,16 @@ class SavedPasswordFlagTest(LauncherWindowTest):
         self.assertEqual(self.window.pass_edit.placeholderText(), "")
         self.assertEqual(self.reopen().pass_edit.placeholderText(), "")
 
+    def test_lookup_finding_a_password_sets_the_flag(self):
+        # A password stored before the flag existed (#27): no store, so only the lookup can set it
+        self.assertEqual(self.window.pass_edit.placeholderText(), "")
+        self.behave(lookup_stdout=SAVED)
+        self.connect("", remember=True)
+        self.assertEqual(self.ops(), ["lookup"])
+        self.assertIn("Using the saved password.", self.window.log_view.toPlainText())
+        self.assertEqual(self.window.pass_edit.placeholderText(), self.PLACEHOLDER)
+        self.assertEqual(self.reopen().pass_edit.placeholderText(), self.PLACEHOLDER)
+
     def test_lookup_returning_nothing_removes_the_flag(self):
         self.store_typed_password()
         self.behave(exit_code=1)
