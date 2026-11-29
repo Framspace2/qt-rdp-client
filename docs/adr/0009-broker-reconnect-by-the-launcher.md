@@ -1,6 +1,6 @@
 # ADR-0009: The launcher reconnects through the broker; FreeRDP auto-reconnect is off
 
-- Status: accepted
+- Status: accepted (decisions 2–3 amended 2026-11-29, #26; see the Amendment)
 - Date: 2026-11-28
 - Supersedes: [ADR-0003](0003-bounded-reconnect-in-client-escape.md), decision 1 (FreeRDP auto-reconnect on, at most 5 attempts). Decision 2 (no watchdog, tray icon, or global shortcut) still holds.
 - Decision ticket: [#22](https://github.com/Framspace2/qt-rdp-client/issues/22), found during the acceptance of spec [#12](https://github.com/Framspace2/qt-rdp-client/issues/12) ([#17](https://github.com/Framspace2/qt-rdp-client/issues/17))
@@ -9,13 +9,13 @@
 
 FreeRDP's auto-reconnect (`rdp_client_reconnect` in FreeRDP 3.33.1) goes straight to the target server the broker redirected to. It returns to the broker only for RDSTLS one-time-token redirects, which do not apply here. During acceptance, every attempt was reset by the target server about 330 ms after the Client Info PDU. The captain confirmed from earlier experience that this farm accepts a session only through the broker, so the direct-host experiment planned in #22 was not run. With ADR-0003's cap, a lost network cost about 78 s of retries that could not succeed. The first connect works, and so does a manual Connect after a drop: it goes through the broker, and the broker hands back the disconnected session, which the server keeps.
 
-`client_auto_reconnect_ex` (`client/common/client.c`) logs `Network disconnect!` at INFO when the transport drops and the server sent no error info. It does this before it checks whether auto-reconnect is on, so the line also appears when auto-reconnect is off.
+`client_auto_reconnect_ex` (`client/common/client.c`) logs `Network disconnect!` at INFO when the transport drops and the server sent no error info (Right Shift+D logs it too; see the Amendment). It does this before it checks whether auto-reconnect is on, so the line also appears when auto-reconnect is off.
 
 ## Decision
 
 1. The session overrides turn FreeRDP auto-reconnect off (`autoreconnection enabled:i:0`).
-2. The launcher repeats the Connect itself (a broker reconnect): it starts FreeRDP again from the same source .rdp, with the same account and password. A drop starts a series when the attempt had a Logon confirmation and its output contains the `[client_auto_reconnect_ex]: Network disconnect!` line (the function tag is required).
-3. Within a series, an attempt that fails with that line or with a network exit code (139, 140, 141, 147) leads to the next attempt. Credentials rejected or expired, a signal, Right Shift+D (145), a logoff, or any other exit ends the series. An attempt with a Logon confirmation starts a new series.
+2. The launcher repeats the Connect itself (a broker reconnect): it starts FreeRDP again from the same source .rdp, with the same account and password. A drop starts a series when the attempt had a Logon confirmation and its output contains the `[client_auto_reconnect_ex]: Network disconnect!` line (the function tag is required), and it did not end with a clean exit code (0, 1, 2, 11, 145).
+3. Within a series, an attempt that fails with that line or with a network exit code (139, 140, 141, 147) leads to the next attempt. Credentials rejected or expired, a signal, a clean exit code (including Right Shift+D, 145, and a logoff) even with that line, or any other exit ends the series. An attempt with a Logon confirmation starts a new series.
 4. A series makes at most 3 attempts, 5 s apart. While it waits, the launcher window comes back with a message showing the attempt number, and a Stop button (Disconnect, relabeled) ends the series. A manual Connect or closing the window also ends it. When the last attempt fails, the message says the reconnections failed.
 5. The password stays in launcher memory from Connect until the series ends, so it is never on a command line and never in the wallet unless ADR-0008 already stored it. A broker reconnect never writes the Saved password; a rejected or expired exit still deletes it (ADR-0007).
 6. The launcher always passes `-sdl-connection-dialog`, which turns off sdl-freerdp3's connection dialog (progress and errors). After an error that dialog stays open about 15 s and closes by itself, and sdl-freerdp3 exits only after it closes: in acceptance every broker reconnect started about 20 s after the drop instead of 5 s. This reverses the choice in [#7](https://github.com/Framspace2/qt-rdp-client/issues/7) (AC4.6) to keep SDL's own dialogs. That choice protected the reconnect dialog's Abort, which decision 1 already removed. The launcher's inline message explains the failure instead.
@@ -37,3 +37,7 @@ FreeRDP's auto-reconnect (`rdp_client_reconnect` in FreeRDP 3.33.1) goes straigh
 - **Enable broker reconnect inside FreeRDP**: no setting does this in 3.33.1. It would need an upstream change.
 - **Keep the connection dialog, accept about 20 s per attempt**: every reconnect, and every failed attempt, waits for the dialog's timeout.
 - **Keep the connection dialog, terminate the client on `Network disconnect!`**: the first reconnect is fast, but failed attempts still wait for the dialog, and a launcher-sent signal would have to stop ending the series.
+
+## Amendment 2026-11-29 (#26)
+
+Acceptance run 2 showed that Right Shift+D also logs `[client_auto_reconnect_ex]: Network disconnect!` before exiting with 145, so the line alone counted the hotkey as a drop and every Right Shift+D reconnected. Decisions 2 and 3 now require that the attempt did not end with a clean exit code. Exit 0 is included: no drop has been seen to exit 0 (drops exit 147), and not reconnecting is the fail-safe side.

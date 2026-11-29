@@ -30,7 +30,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 
 ## Broker reconnect
 - Definition: the launcher repeating the Connect on its own after a network drop: FreeRDP starts again from the same source .rdp with the account and password captured at Connect, so the broker hands back the disconnected session (ADR-0009). At most 3 attempts, 5 s apart, form one series.
-- Boundary: is the launcher's, not FreeRDP's auto-reconnect (off in the session overrides, because it goes straight to the target server); a drop counts only after a Logon confirmation and with FreeRDP's `Network disconnect!` line.
+- Boundary: is the launcher's, not FreeRDP's auto-reconnect (off in the session overrides, because it goes straight to the target server); a drop counts only after a Logon confirmation, with FreeRDP's `Network disconnect!` line, and without a clean exit code (Right Shift+D logs the line too).
 - Avoid: "auto-reconnect" for this (that name is FreeRDP's own mechanism).
 - Resolved ambiguity: the Disconnect button reads "Stop" while a series waits; it, a manual Connect, or closing the window ends the series.
 

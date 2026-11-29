@@ -158,7 +158,7 @@ class NetworkLostTest(unittest.TestCase):
         table = [
             # (exit code, crashed, lines, attempts made in the series) -> network lost
             ((147, False, (LOGON, DROP), 0), True),
-            ((0, False, (LOGON, DROP), 0), True),
+            ((0, False, (LOGON, DROP), 0), False),  # a clean exit is never a drop (#26)
             ((147, False, (LOGON, DROP), 3), True),
             ((147, False, (LOGON,), 0), False),
             ((147, False, (LOGON, tagless), 0), False),
@@ -168,9 +168,14 @@ class NetworkLostTest(unittest.TestCase):
             ((139, False, (), 2), True),
             ((140, False, (), 1), True),
             ((147, False, (), 1), True),
-            ((0, False, (DROP,), 1), True),
+            ((0, False, (DROP,), 1), False),
             ((131, False, (), 1), False),
             ((145, False, (), 1), False),
+            ((145, False, (LOGON, DROP), 0), False),  # Right Shift+D logs the drop line too (#26)
+            ((145, False, (DROP,), 1), False),
+            ((1, False, (LOGON, DROP), 0), False),
+            ((2, False, (LOGON, DROP), 0), False),
+            ((11, False, (DROP,), 1), False),
             ((2, False, (), 1), False),
             ((134, False, (LOGON, DROP), 0), False),
             ((148, False, (DROP,), 1), False),
