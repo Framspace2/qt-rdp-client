@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#
+# Commit-time quality gate: refuse the commit when scripts/check.sh fails.
+# Enabled per clone with:  git config core.hooksPath scripts/git-hooks
+# Bypass once, deliberately:  git commit --no-verify
+
+exec "$(git rev-parse --show-toplevel)/scripts/check.sh"

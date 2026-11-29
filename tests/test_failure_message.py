@@ -1,0 +1,237 @@
+"""Failure message: exit code or signal + attempt output -> inline message text (stdlib unittest, headless)."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from support import launcher
+
+ERR_1 = "[10:00:00:001] [1:2] [ERROR][com.freerdp.core] - [nego_connect]: Failed to connect"
+ERR_2 = "[10:00:00:002] [1:2] [ERROR][com.freerdp.core] - [abortConnect]: ERRCONNECT_CONNECT_CANCELLED"
+INFO = "[10:00:00:000] [1:2] [INFO][com.freerdp.client.common] - [x]: hello"
+DROP = ("[10:00:00:003] [1:2] [INFO][com.freerdp.client.common] - "
+        "[client_auto_reconnect_ex]: Network disconnect!")
+LOGON = ("[10:00:00:002] [1:2] [INFO][com.freerdp.client.common] - "
+         "[client_common_save_session_info]: Logon Info V2 [CONTOSO\\first.last [3]]")
+CERT_NEW = "[10:00:00:004] [1:2] [INFO][com.freerdp.crypto] - [tls]: No certificate stored, automatically accepting."
+SSL_ONLY = ("[10:00:00:001] [1:2] [WARN][com.freerdp.core.nego] - [nego_process_negotiation_failure]: "
+            "Error: SSL_NOT_ALLOWED_BY_SERVER")
+TLS_147 = "Connection dropped: unstable network or incompatible TLS."
+WEAK_CHANNEL = ("The target server only accepts standard RDP security (weak channel): "
+                "this can only be fixed on the server side.")
+
+
+class FailureMessageTest(unittest.TestCase):
+    def test_hinted_exit_code(self):
+        self.assertEqual(
+            launcher.failure_message(154, False, INFO),
+            "Credentials rejected: check username, domain, and password. "
+            "Do not keep retrying, the account may get locked.")
+
+    def test_exit_hint_combined_with_log_hint(self):
+        self.assertEqual(
+            launcher.failure_message(143, False, f"{INFO}\n{CERT_NEW}\n{ERR_1}\n"),
+            "TLS handshake failed or the server certificate changed. If the change is "
+            "expected, delete its file in ~/.config/freerdp/server/ and reconnect.\n"
+            "First connection to this server: certificate stored. The \"HOST IDENTIFICATION\" "
+            "warnings in the log are expected this time only.")
+
+    def test_log_hint_without_exit_hint(self):
+        self.assertEqual(
+            launcher.failure_message(23, False, "[ERROR][com.winpr.commandline] - "
+                                     "[CommandLineParseArgumentsA]: Failed at index 2 [x]: Unexpected keyword"),
+            "Invalid FreeRDP arguments: see the log.\n"
+            "FreeRDP could not parse an argument: check \"Extra arguments\".")
+
+    def test_unhinted_without_error_line(self):
+        self.assertEqual(launcher.failure_message(131, False, f"{INFO}\n"),
+                         "Session failed (code 131): see the log")
+
+    def test_unhinted_last_error_line_wins(self):
+        self.assertEqual(launcher.failure_message(131, False, f"{ERR_1}\n{INFO}\n{ERR_2}\n{INFO}\n"),
+                         f"Session failed (code 131): see the log\n{ERR_2}")
+
+    def test_success_and_clean_endings_show_nothing(self):
+        for code in (0, 1, 2, 11, 145):
+            with self.subTest(code=code):
+                self.assertIsNone(launcher.failure_message(code, False, f"{CERT_NEW}\n{ERR_1}\n"))
+
+    def test_signal(self):
+        # 11 is a clean exit code but SIGSEGV as a signal: still a failure
+        self.assertEqual(launcher.failure_message(11, True, f"{ERR_1}\n"),
+                         f"Session terminated by signal 11: see the log\n{ERR_1}")
+        self.assertEqual(launcher.failure_message(15, True, ""),
+                         "Session terminated by signal 15: see the log")
+
+    def test_147_hint(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{DROP}\n"),
+                         "Connection dropped: unstable network or incompatible TLS.")
+
+    def test_lost_series_leads_the_message(self):
+        failed = launcher.BROKER_RECONNECT_FAILED
+        for code, output, expected in [
+            (0, f"{DROP}\n", failed),  # a clean exit still failed the series
+            (141, "", f"{failed}\nServer unreachable: check network, VPN, and host name."),
+            (131, f"{DROP}\n{ERR_1}\n", f"{failed}\nSession failed (code 131): see the log\n{ERR_1}"),
+        ]:
+            with self.subTest(code=code):
+                self.assertEqual(launcher.failure_message(code, False, output, lost=True), expected)
+
+    def test_dropped_series_is_only_the_lead(self):
+        # The weak-channel note fires on every session to that host, and the lead already says
+        # the connection was lost
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{DROP}\n", lost=True),
+                         launcher.BROKER_RECONNECT_FAILED)
+
+    def test_lost_series_keeps_other_hints_without_weak_channel_note(self):
+        self.assertEqual(launcher.failure_message(141, False, f"{SSL_ONLY}\n", lost=True),
+                         f"{launcher.BROKER_RECONNECT_FAILED}\n"
+                         "Server unreachable: check network, VPN, and host name.")
+
+    def test_drop_after_logon_says_so(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{LOGON}\n", logged_on=True),
+                         "Session dropped after logon: the network connection was lost.")
+
+    def test_drop_before_logon_keeps_todays_hints(self):
+        self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{DROP}\n"),
+                         f"{TLS_147}\n{WEAK_CHANNEL}")
+
+
+class AttemptDigestTest(unittest.TestCase):
+    def test_lines_split_across_reads_are_detected(self):
+        digest = launcher.AttemptDigest()
+        self.assertEqual(digest.feed(f"{INFO}\n{CERT_NEW[:30]}", "stdout"), [])
+        self.assertEqual(digest.feed(f"{CERT_NEW[30:]}\n", "stdout"),
+                         ["No certificate stored, automatically accepting"])
+        self.assertEqual(digest.feed(ERR_1[:20], "stderr"), [])
+        self.assertEqual(digest.feed(f"{ERR_1[20:]}\n", "stderr"), [])
+        self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1}")
+
+    def test_stdout_line_cut_by_stderr_lines_is_detected(self):
+        # FreeRDP writes INFO to block-buffered stdout and ERROR to unbuffered stderr: a stdout
+        # line can be cut at a flush with whole stderr lines arriving between the halves
+        for line, seen in [(LOGON, lambda d: d.logon_confirmed), (DROP, lambda d: d.network_drop)]:
+            with self.subTest(line=line):
+                digest = launcher.AttemptDigest()
+                digest.reset(("contoso", "first.last"))
+                digest.feed(f"{INFO}\n{line[:40]}", "stdout")
+                digest.feed(f"{ERR_1}\n", "stderr")
+                digest.feed(f"{line[40:]}\n", "stdout")
+                self.assertTrue(seen(digest))
+                self.assertEqual(digest.text(), ERR_1)
+
+    def test_partial_trailing_line_taken_at_finish(self):
+        digest = launcher.AttemptDigest()
+        digest.reset(("contoso", "first.last"))
+        digest.feed(f"{INFO}\n{LOGON}", "stdout")
+        digest.feed(f"{CERT_NEW}\n{ERR_2}", "stderr")
+        self.assertEqual((digest.text(), digest.logon_confirmed), (CERT_NEW, False))
+        self.assertEqual(digest.finish(), [])
+        self.assertEqual((digest.text(), digest.logon_confirmed), (f"{CERT_NEW}\n{ERR_2}", True))
+        self.assertEqual(digest.finish(), [])
+
+    def test_marker_reported_once(self):
+        digest = launcher.AttemptDigest()
+        self.assertEqual(digest.feed(f"{CERT_NEW}\n", "stdout"), ["No certificate stored, automatically accepting"])
+        self.assertEqual(digest.feed(f"{CERT_NEW}\n", "stderr"), [])
+
+    def test_bounded_for_many_lines(self):
+        digest = launcher.AttemptDigest()
+        for i in range(10000):
+            digest.feed(f"{INFO}\n{CERT_NEW}\n{DROP}\n", "stdout")
+            digest.feed(f"{ERR_1} #{i}\n", "stderr")
+        self.assertEqual(digest.text(), f"{CERT_NEW}\n{ERR_1} #9999")
+        self.assertTrue(digest.network_drop)
+
+
+class NetworkLostTest(unittest.TestCase):
+    KEY = ("contoso", "first.last")
+
+    def digest(self, *lines: str) -> "launcher.AttemptDigest":
+        digest = launcher.AttemptDigest()
+        digest.reset(self.KEY)
+        digest.feed("".join(f"{line}\n" for line in lines), "stdout")
+        return digest
+
+    def test_table(self):
+        tagless = "[10:00:00:003] [1:2] [INFO][x] - [other]: Network disconnect!"
+        table = [
+            # (exit code, crashed, lines, attempts made in the series) -> network lost
+            ((147, False, (LOGON, DROP), 0), True),
+            ((0, False, (LOGON, DROP), 0), False),  # a clean exit is never a drop (#26)
+            ((147, False, (LOGON, DROP), 3), True),
+            ((147, False, (LOGON,), 0), False),
+            ((147, False, (LOGON, tagless), 0), False),
+            ((147, False, (DROP,), 0), False),
+            ((141, False, (), 0), False),
+            ((141, False, (), 1), True),
+            ((139, False, (), 2), True),
+            ((140, False, (), 1), True),
+            ((147, False, (), 1), True),
+            ((0, False, (DROP,), 1), False),
+            ((131, False, (), 1), False),
+            ((145, False, (), 1), False),
+            ((145, False, (LOGON, DROP), 0), False),  # Right Shift+D logs the drop line too (#26)
+            ((145, False, (DROP,), 1), False),
+            ((1, False, (LOGON, DROP), 0), False),
+            ((2, False, (LOGON, DROP), 0), False),
+            ((11, False, (DROP,), 1), False),
+            ((2, False, (), 1), False),
+            ((134, False, (LOGON, DROP), 0), False),
+            ((148, False, (DROP,), 1), False),
+            ((147, True, (LOGON, DROP), 0), False),
+            ((9, True, (), 1), False),
+        ]
+        for (code, crashed, lines, attempts), expected in table:
+            with self.subTest(code=code, crashed=crashed, lines=lines, attempts=attempts):
+                self.assertIs(launcher.network_lost(code, crashed, self.digest(*lines), attempts), expected)
+
+
+class PasswordUnusableTest(unittest.TestCase):
+    def test_classification_table(self):
+        table = {
+            0: False, 11: False, 131: False, 132: False, 133: False, 135: False, 141: False,
+            143: False, 147: False, 151: False, 153: False, 155: False, 157: False,
+            134: True, 154: True, 159: True,   # credentials rejected
+            148: True, 149: True, 152: True,   # password expired or must change
+        }
+        for code, expected in table.items():
+            with self.subTest(code=code):
+                self.assertIs(launcher.password_unusable(code), expected)
+
+
+class FailureBoxSmokeTest(unittest.TestCase):
+    """The inline message on a real dialog; /bin/true stands in for FreeRDP."""
+
+    def setUp(self):
+        self.app = launcher.QApplication.instance() or launcher.QApplication([])
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        rdp = Path(tmp.name) / "source.rdp"
+        rdp.write_text("full address:s:host.invalid\n", encoding="utf-8")
+        self.window = launcher.RdpLauncher(str(rdp))
+        self.addCleanup(self.window.deleteLater)
+        # Connect with "Remember password" unticked clears the entry: never reach the real wallet
+        self.window.passwords.program = str(Path(tmp.name) / "no-secret-tool")
+
+    def test_hidden_shown_on_failure_cleared_on_connect(self):
+        w = self.window
+        self.assertTrue(w.failure_box.isHidden())
+
+        w.digest.feed(f"{ERR_1}\n", "stderr")
+        w._process_finished(131, launcher.QProcess.ExitStatus.NormalExit)
+        self.assertFalse(w.failure_box.isHidden())
+        self.assertEqual(w.failure_label.text(), f"Session failed (code 131): see the log\n{ERR_1}")
+
+        w.freerdp = "/bin/true"
+        w.user_edit.setText("user")
+        w.pass_edit.setText("secret")
+        w._connect()
+        self.assertTrue(w.failure_box.isHidden())
+        self.assertEqual((w.digest.text(), w.digest.finish(), w.digest.text()), ("", [], ""))
+        self.assertTrue(w.process.waitForFinished(5000))
+        self.assertTrue(w.failure_box.isHidden())
+
+
+if __name__ == "__main__":
+    unittest.main()
