@@ -671,6 +671,10 @@ class RdpLauncher(QDialog):
             # The connection dialog stays open ~15 s after an error, which delays every broker
             # reconnect; the launcher's inline message explains failures instead (ADR-0009)
             "-sdl-connection-dialog",
+            # Forces NTLM: Negotiate skips both Kerberos entries before libkrb5 is touched (ADR-0012)
+            "/auth-pkg-list:!kerberos,!u2u",
+            # The session window gets the launcher's app_id, so the desktop groups it with the launcher
+            f"/wm-class:{APP_NAME}",
         ]
         if self.scale_spin.value() != 100:
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
@@ -775,8 +779,8 @@ class RdpLauncher(QDialog):
         # Arguments via environment variable: they do not show up in `ps`
         env = QProcessEnvironment.systemEnvironment()
         env.insert("FREERDP_ARGS", "\n".join(args))
-        # Kerberos fails anyway (the realm would be the NetBIOS name): without a
-        # krb5 configuration the fallback to NTLM is immediate
+        # Backstop only: /auth-pkg-list forces NTLM (ADR-0012); this keeps Kerberos from a
+        # krb5 configuration or ccache if the list is ever not in effect
         env.insert("KRB5_CONFIG", "/dev/null")
         env.remove("KRB5CCNAME")
         self.process.setProcessEnvironment(env)
