@@ -19,9 +19,10 @@ Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plu
 ## Shared background
 - Glossary: GLOSSARY.md
 - Decision records: docs/adr/ — one file per load-bearing decision, numbered `NNNN-<slug>.md`; add the next number when a decision settles. Start with docs/adr/0001-adopt-shipyard-harness.md for why the harness, the hooks, and English-only exist.
+- Standards: docs/standards/ — checkable rules with their why; `architecture.md` covers code in `rdp-launcher.py`. Read it before changing launcher behavior.
 
 ## Tools and guardrails
-- `scripts/check.sh` — repository checks: Python and shell syntax of every tracked or new script. Extend it when a real linter or test suite arrives, so the commit gate picks it up.
+- `scripts/check.sh` — repository checks: Python and shell syntax of every tracked or new script, then the `tests/` suite once per installed Qt binding; a binding it skips is named as "not installed" in its output. Extend it when a linter arrives, so the commit gate picks it up.
 - `scripts/git-hooks/pre-commit` — runs `scripts/check.sh` on every commit. Each clone enables it once with `git config core.hooksPath scripts/git-hooks`; `git commit --no-verify` bypasses it deliberately.
 - `scripts/confirm-destructive-git.py` — Claude Code `PreToolUse` hook registered in `.claude/settings.json`: `git push` (including force), `git reset --hard`, `git clean`, and `git branch -d/-D` require explicit human approval. (Why: these lose work or publish history and cannot be undone by the agent.) To disable it, remove the entry from `.claude/settings.json`.
 

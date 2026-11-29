@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Repository checks: syntax of every Python and shell script, then the unittest suite in tests/.
+# Repository checks: syntax of every Python and shell script, then the unittest suite in tests/,
+# once per installed Qt binding (PySide6, PyQt6), because the launcher must run unchanged on both.
 # Run before finishing a change; the pre-commit hook runs it too.
 #
 # Usage: scripts/check.sh   (from anywhere inside the repository)
@@ -40,9 +41,19 @@ if [[ -d tests ]]; then
     trap 'rm -rf "$xdg_tmp"' EXIT
     export XDG_CONFIG_HOME="$xdg_tmp/config" XDG_RUNTIME_DIR="$xdg_tmp/runtime"
     mkdir -m 700 "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
-    QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q \
-        || { echo "✗ unit tests failed" >&2; status=1; }
+    tested=()
+    for binding in PySide6 PyQt6; do
+        if ! python3 -c "import $binding.QtCore" 2>/dev/null; then
+            echo "· $binding not installed: unit tests not run on it"
+            continue
+        fi
+        tested+=("$binding")
+        QT_BINDING="$binding" QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 \
+            python3 -m unittest discover -s tests -q \
+            || { echo "✗ unit tests failed on $binding" >&2; status=1; }
+    done
+    [[ ${#tested[@]} -gt 0 ]] || { echo "✗ neither PySide6 nor PyQt6 is installed: unit tests not run" >&2; status=1; }
 fi
 
-[[ $status -eq 0 ]] && echo "✓ checks passed (${#py_files[@]} Python, ${#sh_files[@]} shell)"
+[[ $status -eq 0 ]] && echo "✓ checks passed (${#py_files[@]} Python, ${#sh_files[@]} shell; tests on: ${tested[*]:-none})"
 exit $status
