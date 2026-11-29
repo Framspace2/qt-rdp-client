@@ -731,6 +731,7 @@ class RdpLauncher(QDialog):
             self._log("No saved password for this account.")
             self._ask_password()
             return
+        self._set_saved_flag(key, True)  # also flags a password stored before the flag existed (#27)
         self._log("Using the saved password.")
         self._launch(rdp_file, user, domain, key, saved, typed=False)
 
