@@ -716,7 +716,7 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.assertEqual(self.window.reconnect_attempts, 0)
         self.assert_password_never_on_argv_or_env(PASSWORD)
 
-    def test_every_launch_forces_ntlm_and_names_the_window_before_extra_arguments(self):
+    def test_every_launch_passes_auth_pkg_list_and_wm_class_before_extra_arguments(self):
         self.window.extra_edit.setText("/extra-marker")
         self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
         launches = self.launches()
@@ -728,8 +728,9 @@ class BrokerReconnectTest(LauncherWindowTest):
                 self.assertLess(lines.index(own), lines.index("/extra-marker"))
 
     def test_every_launch_keeps_the_krb5_backstop_environment(self):
-        os.environ["KRB5CCNAME"] = "FILE:/tmp/ccache-from-the-user"
-        self.addCleanup(os.environ.pop, "KRB5CCNAME", None)
+        patcher = mock.patch.dict(os.environ, {"KRB5CCNAME": "FILE:/tmp/ccache-from-the-user"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
         self.assertEqual(self.krb5_envs(), [{"KRB5_CONFIG": "/dev/null", "KRB5CCNAME": None}] * 2)
 
