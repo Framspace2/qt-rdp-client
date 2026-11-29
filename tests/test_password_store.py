@@ -93,6 +93,7 @@ class AccountKeyTest(unittest.TestCase):
             (("DOMAIN\\User", "OTHER"), ("domain", "user")),
             (("User@Domain.TLD", "OTHER"), ("", "user@domain.tld")),
             (("User@Domain.TLD", ""), ("", "user@domain.tld")),
+            (("first.last@contoso.com", "CONTOSO"), ("", "first.last@contoso.com")),
             (("First.Last", "CONTOSO"), ("contoso", "first.last")),
             (("First.Last", ""), ("", "first.last")),
             (("  First.Last ", " CONTOSO  "), ("contoso", "first.last")),
@@ -783,6 +784,18 @@ class BrokerReconnectTest(LauncherWindowTest):
                 self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), code), ((LOGON_LINE,), "0"))
                 self.assertEqual(len(self.launches()), 2)
 
+    def test_drop_after_logon_schedules_reconnect_with_or_without_errinfo(self):
+        other = ("[12:00:00:002] [1234:5678] [INFO][com.freerdp.core] - "
+                 "[rdp_recv_set_error_info_data_pdu]: ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION (0x00000005)\n")
+        for extra in ((), (other,)):
+            with self.subTest(errinfo=bool(extra)):
+                self.start_waiting_series(((LOGON_LINE, DROP_LINE) + extra, "147"))
+                self.assertIsNotNone(self.window.reconnect)
+                self.assertIn("(1 of 3)", self.message())
+                log = self.window.log_view.toPlainText()
+                self.assertEqual(log.count("NOTE: another connection to the same account"), len(extra))
+                self.window.disconnect_btn.click()
+
     def test_stop_during_the_wait_ends_the_series(self):
         w = self.window
         self.start_waiting_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
@@ -870,6 +883,59 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.fire_reconnect_now()
         self.assert_series_ended_after_one_launch()
         self.assertIn("Unable to start", self.window.log_view.toPlainText())
+
+
+
+class UsernameAndHintsWindowTest(LauncherWindowTest):
+    REDIRECT = ("[12:00:00:000] [1234:5678] [INFO][com.freerdp.core.rdp] - "
+                "[rdp_redirection_apply_settings]: TargetNetAddresses[0]=10.0.0.5\n")
+    IDLE = "[12:00:00:001] [1234:5678] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_IDLE_TIMEOUT (0x00000003)\n"
+
+    def message(self) -> str | None:
+        w = self.window
+        return w.failure_label.text() if not w.failure_box.isHidden() else None
+
+    def test_username_placeholder_suggests_domain_user_without_at(self):
+        placeholder = self.window.user_edit.placeholderText()
+        self.assertIn("DOMAIN\\user", placeholder)
+        self.assertIn("bare user name", placeholder)
+        self.assertNotIn("@", placeholder)
+
+    def test_upn_reaches_freerdp_as_typed_and_keeps_account_identity(self):
+        w = self.window
+        w.user_edit.setText("first.last@contoso.com")
+        w.domain_edit.setText("CONTOSO")
+        self.connect(PASSWORD, remember=True, output=(self.REDIRECT,
+                     LOG_PREFIX + "Logon Info V2 [CONTOSO\\first.last [3]]\n"))
+        self.assertEqual(self.freerdp_arg("/u:"), "first.last@contoso.com")
+        self.assertIsNone(self.freerdp_arg("/d:"))
+        self.assertEqual(self.ops(), ["store"])  # the Logon confirmation matched the part before @
+
+    def test_upn_hint_shown_for_upn_after_redirect_and_credentials_exit(self):
+        self.window.user_edit.setText("first.last@contoso.com")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertTrue(self.message().endswith(launcher.UPN_HINT))
+        self.assertIn("DOMAIN\\user", self.message())
+        self.assertIn("Domain field", self.message())
+        self.window.user_edit.setText("CONTOSO\\first.last")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertNotIn(launcher.UPN_HINT, self.message())
+
+    def test_errinfo_hint_changes_no_saved_password_decision(self):
+        # Same exit code and output without the ERRINFO line gives the same wallet operations
+        for code, typed, output, expected in [
+            ("134", "", (), ["lookup", "clear"]),
+            ("0", PASSWORD, (LOGON_LINE,), ["store"]),
+        ]:
+            for extra in ((), (self.IDLE,)):
+                with self.subTest(code=code, errinfo=bool(extra)):
+                    (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                    self.behave(lookup_stdout=SAVED)
+                    self.connect(typed, remember=True, freerdp_exit=code, output=output + extra)
+                    self.assertEqual(self.ops(), expected)
+                    if extra and code == "134":
+                        self.assertEqual(self.message().count("idle time limit"), 1)
+                        self.assertEqual(self.window.log_view.toPlainText().count("NOTE: the server ended the session after its idle time limit."), 1)
 
 
 if __name__ == "__main__":
