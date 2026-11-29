@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from support import launcher
@@ -283,6 +284,7 @@ class FailureBoxSmokeTest(unittest.TestCase):
 
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
+        launcher.syslog.syslog.reset_mock()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         rdp = Path(tmp.name) / "source.rdp"
@@ -309,6 +311,53 @@ class FailureBoxSmokeTest(unittest.TestCase):
         self.assertEqual((w.digest.text(), w.digest.finish(), w.digest.text()), ("", [], ""))
         self.assertTrue(w.process.waitForFinished(5000))
         self.assertTrue(w.failure_box.isHidden())
+
+
+class JournalEntryTest(unittest.TestCase):
+    """ADR-0011: one attempt's outcome -> (syslog priority, line), markers only."""
+
+    def test_table(self):
+        info, warning = launcher.syslog.LOG_INFO, launcher.syslog.LOG_WARNING
+        table = [
+            ((0, False, [], []), info, "exit=0 errors=- hints=[]"),
+            ((145, False, [], []), info, "exit=145 errors=- hints=[]"),
+            ((131, False, [], []), warning, "exit=131 errors=- hints=[]"),
+            ((9, True, [], []), warning, "signal=9 errors=- hints=[]"),
+            # A signal number equal to a clean code is still not a Clean exit
+            ((0, True, [], []), warning, "signal=0 errors=- hints=[]"),
+            ((None, False, [], []), warning, "start=failed errors=- hints=[]"),
+            # Markers can contain spaces and commas: hints= runs to the end of the line
+            ((132, False, [], ["No certificate stored, automatically accepting"]), warning,
+             'exit=132 errors=- hints=["No certificate stored, automatically accepting"]'),
+            ((132, False, ["ERRCONNECT_LOGON_FAILURE", "ERRINFO_IDLE_TIMEOUT"],
+              ["ERRINFO_IDLE_TIMEOUT", launcher.UPN_AFTER_REDIRECT]), warning,
+             'exit=132 errors=ERRCONNECT_LOGON_FAILURE,ERRINFO_IDLE_TIMEOUT '
+             'hints=["ERRINFO_IDLE_TIMEOUT","UPN_AFTER_REDIRECT"]'),
+        ]
+        for args, priority, line in table:
+            with self.subTest(args=args):
+                self.assertEqual(launcher.journal_entry(*args), (priority, line))
+
+    def test_digest_collects_error_names_from_full_output_in_first_appearance_order(self):
+        digest = launcher.AttemptDigest()
+        digest.feed("[ERROR][x] - ERRCONNECT_LOGON_FAILURE\n"
+                    "[INFO][x] - ERRINFO_RPC_INITIATED_DISCONNECT (0x1)\n"
+                    "[INFO][x] - ERRCONNECT_LOGON_FAILURE again\n"
+                    "[ERROR][x] - ERRCONNECT_CONNECT_CANCELLED\n", "stdout")
+        digest.feed("ERRINFO_IDLE_TIMEOUT", "stderr")
+        digest.finish()
+        self.assertEqual([*digest.error_names], [
+            "ERRCONNECT_LOGON_FAILURE", "ERRINFO_RPC_INITIATED_DISCONNECT",
+            "ERRCONNECT_CONNECT_CANCELLED", "ERRINFO_IDLE_TIMEOUT"])
+        digest.reset()
+        self.assertEqual([*digest.error_names], [])
+
+
+class OpenJournalTest(unittest.TestCase):
+    def test_tag_is_rdp_launcher(self):
+        with mock.patch.object(launcher.syslog, "openlog") as openlog:
+            launcher.open_journal()
+        openlog.assert_called_once_with("rdp-launcher")
 
 
 if __name__ == "__main__":

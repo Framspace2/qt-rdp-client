@@ -145,6 +145,7 @@ class FakeToolsTest(unittest.TestCase):
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
         # Settings persist in the shared XDG_CONFIG_HOME: start each test from none
+        launcher.syslog.syslog.reset_mock()
         settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
         settings.clear()
         settings.sync()
@@ -936,6 +937,98 @@ class UsernameAndHintsWindowTest(LauncherWindowTest):
                     if extra and code == "134":
                         self.assertEqual(self.message().count("idle time limit"), 1)
                         self.assertEqual(self.window.log_view.toPlainText().count("NOTE: the server ended the session after its idle time limit."), 1)
+
+
+class JournalWiringTest(LauncherWindowTest):
+    """ADR-0011: the real dialog writes one journal line per connection attempt."""
+
+    def setUp(self):
+        super().setUp()
+        self.window.reconnect_timer.setInterval(10)
+        self.journal = launcher.syslog.syslog
+
+    def lines(self) -> list[tuple[int, str]]:
+        return [call.args for call in self.journal.call_args_list]
+
+    def test_clean_exit_is_one_info_line(self):
+        self.connect(PASSWORD, remember=False, output=(LOGON_LINE,))
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_INFO, "exit=0 errors=- hints=[]")])
+
+    def test_failure_is_one_warning_line_with_errors_and_hints(self):
+        errinfo = LOG_PREFIX + "ERRINFO_IDLE_TIMEOUT (0x00000003)\n"
+        self.connect(PASSWORD, remember=False, freerdp_exit="131",
+                     output=(errinfo, "[ERROR][x] - ERRCONNECT_CONNECT_FAILED\n", errinfo))
+        self.assertEqual(self.lines(), [(
+            launcher.syslog.LOG_WARNING,
+            'exit=131 errors=ERRINFO_IDLE_TIMEOUT,ERRCONNECT_CONNECT_FAILED hints=["ERRINFO_IDLE_TIMEOUT"]')])
+
+    def test_signal_line(self):
+        self.connect(PASSWORD, remember=False, freerdp_exit="kill")
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "signal=9 errors=- hints=[]")])
+
+    def test_upn_hint_marker(self):
+        self.window.user_edit.setText("first.last@contoso.com")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132",
+                     output=(UsernameAndHintsWindowTest.REDIRECT,))
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING,
+                                         'exit=132 errors=- hints=["UPN_AFTER_REDIRECT"]')])
+
+    def test_failed_start_is_one_warning_line(self):
+        self.window.freerdp = str(self.bin / "missing-freerdp")
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_is_one_warning_line(self):
+        w = self.window
+        w.pass_edit.setText(PASSWORD)
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            w._connect()
+        self.assertEqual(self.warnings, ["Unable to prepare the connection:\ngone"])
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_of_a_broker_reconnect_is_one_more_line(self):
+        w = self.window
+        (self.bin / "freerdp_runs").write_text(json.dumps([
+            {"output": [LOGON_LINE, DROP_LINE], "exit": "147"}]))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and w.reconnect_timer.isActive()))
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            self.assertTrue(wait_until(lambda: w.reconnect is None))
+        self.assertEqual([line for _, line in self.lines()],
+                         ["exit=147 errors=- hints=[]", "start=failed errors=- hints=[]"])
+
+    def test_each_broker_reconnect_attempt_has_its_own_line(self):
+        w = self.window
+        (self.bin / "freerdp_runs").write_text(json.dumps([
+            {"output": [LOGON_LINE, DROP_LINE], "exit": "147"},
+            {"output": [DROP_LINE], "exit": "147"},
+            {"output": [LOGON_LINE], "exit": "0"}]))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and not w.reconnect_timer.isActive()
+                                   and w.reconnect is None))
+        self.assertEqual([line for _, line in self.lines()],
+                         ["exit=147 errors=- hints=[]", "exit=147 errors=- hints=[]",
+                          "exit=0 errors=- hints=[]"])
+        self.assertEqual([p for p, _ in self.lines()],
+                         [launcher.syslog.LOG_WARNING, launcher.syslog.LOG_WARNING, launcher.syslog.LOG_INFO])
+
+    def test_line_never_carries_host_account_password_or_arguments(self):
+        w = self.window
+        w.user_edit.setText("first.last@contoso.com")
+        w.domain_edit.setText("CONTOSO")
+        w.extra_edit.setText("/gfx:AVC444 /my-extra-flag")
+        output = (
+            "[ERROR][x] - ERRCONNECT_LOGON_FAILURE host.invalid first.last@contoso.com CONTOSO "
+            f"{PASSWORD} /p:{PASSWORD} /v:host.invalid /gfx:AVC444 /my-extra-flag FREERDP_ARGS\n",
+            UsernameAndHintsWindowTest.REDIRECT)
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=output)
+        [(_, line)] = self.lines()
+        self.assertEqual(line, 'exit=132 errors=ERRCONNECT_LOGON_FAILURE hints=["UPN_AFTER_REDIRECT"]')
+        for secret in ("host.invalid", "first.last", "contoso", "CONTOSO", PASSWORD, "/p:", "/v:",
+                       "/gfx", "my-extra-flag", "FREERDP_ARGS", "10.0.0.5"):
+            self.assertNotIn(secret, line)
 
 
 if __name__ == "__main__":

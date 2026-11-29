@@ -12,12 +12,14 @@ Usage:
     python3 rdp-launcher.py [file.rdp]
 """
 
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import syslog
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -105,6 +107,7 @@ LOG_HINTS = {
         "the server ended the session at its session time limit.",
 }
 BROKER_REDIRECT = "TargetNetAddresses"
+ERROR_NAME = re.compile(r"\bERR(?:CONNECT|INFO)_[A-Z0-9_]+")
 # UPN hint (#36): no log line identifies this failure, so failure_message adds it from the Connect
 # account, a broker redirect in the output, and the exit code.
 UPN_AFTER_REDIRECT = "UPN_AFTER_REDIRECT"
@@ -185,7 +188,8 @@ def logon_confirmed(line: str, key: tuple[str, str]) -> bool:
 class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
-    Keeps the first line of each log-hint marker and the last [ERROR] line, and whether a Logon
+    Keeps the first line of each log-hint marker, the ERRCONNECT_*/ERRINFO_* names in first-seen
+    order (ADR-0011) and the last [ERROR] line, and whether a Logon
     confirmation for logon_key and a network drop were seen. FreeRDP writes INFO and below to
     stdout (block-buffered on a pipe) and WARN and above to stderr (unbuffered), so a stdout line
     can be cut at a flush with stderr lines in between: each channel keeps its partial trailing
@@ -205,6 +209,7 @@ class AttemptDigest:
         self.last_error = ""
         self.redirect_line = ""
         self.network_drop = False
+        self.error_names: dict[str, None] = {}
 
     def feed(self, chunk: str, channel: str) -> list[str]:
         """Add a read of one output channel (one of CHANNELS); returns the log-hint markers seen
@@ -223,6 +228,7 @@ class AttemptDigest:
         line = line.strip()
         new = [marker for marker in log_hint_markers(line) if marker not in self.hint_lines]
         self.hint_lines |= dict.fromkeys(new, line)
+        self.error_names |= dict.fromkeys(ERROR_NAME.findall(line))
         if "[ERROR]" in line:
             self.last_error = line
         if NETWORK_DROP in line:
@@ -242,6 +248,27 @@ def upn_hint_fires(exit_code: int, crashed: bool, output: str, user: str) -> boo
     the output, and exit 132 or a credentials-rejected code."""
     return ("@" in user and BROKER_REDIRECT in output and not crashed
             and exit_code in (132, *CREDENTIALS_REJECTED))
+
+
+def journal_entry(exit_code: int | None, crashed: bool, errors: list[str],
+                  hints: list[str]) -> tuple[int, str]:
+    """(syslog priority, line) for one finished attempt (ADR-0011): markers only, never the host,
+    the account, arguments, environment or raw log lines. exit_code None: FreeRDP failed to start.
+    Info priority for a Clean exit, warning for anything else.
+
+    hints are the log-hint markers whose NOTE fired in the log pane during the attempt (not only
+    those in the inline message), plus UPN_AFTER_REDIRECT when upn_hint_fires; exit hints are
+    covered by the exit code. hints= is always the last field and runs to the end of the line,
+    because markers can contain spaces and commas, so a reader must not split it on spaces."""
+    if exit_code is None:
+        outcome = "start=failed"
+    else:
+        outcome = f"signal={exit_code}" if crashed else f"exit={exit_code}"
+    clean = not crashed and exit_code in CLEAN_EXITS
+    # hints= stays last and runs to the end of the line: markers can contain spaces and commas
+    line = (f"{outcome} errors={','.join(errors) or '-'} "
+            f"hints={json.dumps(hints, separators=(',', ':'))}")
+    return (syslog.LOG_INFO if clean else syslog.LOG_WARNING), line
 
 
 def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
@@ -774,6 +801,7 @@ class RdpLauncher(QDialog):
             args = self._build_args(self.session_rdp, user, domain, password)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
+            syslog.syslog(*journal_entry(None, False, [], []))  # a failed start (ADR-0011)
             self._end_reconnect()
             self._cleanup()
             return
@@ -857,6 +885,11 @@ class RdpLauncher(QDialog):
             if key := self.session_key:
                 self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
             self.pass_edit.clear()
+        _, user, *_ = self.reconnect or (None, "")
+        hints = [*self.digest.hint_lines]
+        if upn_hint_fires(exit_code, crashed, self.digest.text(), user):
+            hints.append(UPN_AFTER_REDIRECT)
+        syslog.syslog(*journal_entry(exit_code, crashed, [*self.digest.error_names], hints))
         if self.digest.logon_confirmed:
             self.reconnect_attempts = 0  # the session was up: a later drop starts a new series
         lost = bool(self.reconnect) and network_lost(exit_code, crashed, self.digest,
@@ -865,7 +898,6 @@ class RdpLauncher(QDialog):
             self._cleanup()
             self._schedule_reconnect()
             return
-        _, user, *_ = self.reconnect or (None, "")
         message = failure_message(exit_code, crashed, self.digest.text(), lost,
                                   logged_on=self.digest.logon_confirmed, user=user)
         self._end_reconnect()
@@ -877,6 +909,7 @@ class RdpLauncher(QDialog):
     def _process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._log(f"Unable to start {self.freerdp}: {self.process.errorString()}")
+            syslog.syslog(*journal_entry(None, False, [], []))
             self._end_reconnect()
             self._cleanup()
 
@@ -913,7 +946,13 @@ class RdpLauncher(QDialog):
         self.log_view.appendPlainText(message)
 
 
+def open_journal():
+    # APP_NAME is also the journal tag: `journalctl -t rdp-launcher`
+    syslog.openlog(APP_NAME)
+
+
 def main():
+    open_journal()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)
