@@ -51,3 +51,9 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Boundary: is the only signal that stores a typed password; an exit code, clean or not, never does.
 - Avoid: "successful connection" (FreeRDP connects successfully even when a wrong TLS-only autologon lands on the Windows logon screen).
 - Resolved ambiguity: the username is compared case-insensitively, the domain is not; for `user@domain.tld` the part before `@` is compared.
+
+## Clean exit
+- Definition: a FreeRDP exit code the launcher treats as an intended end of the session (`CLEAN_EXITS`, checked against `sdl-freerdp3` 3.33.1 in #15): 0, 1, 2, 11 (Windows logoff), and 145 (disconnect while connecting, and Right Shift+D).
+- Boundary: a clean exit shows no failure message, never starts a Broker reconnect, and never stores a typed password; a kill by a signal is never a clean exit.
+- Avoid: "success" (a clean exit says nothing about the logon; that is the Logon confirmation).
+- Resolved ambiguity: a clean exit that logged `Network disconnect!` stays clean, because Right Shift+D logs that line too (#26).
