@@ -104,10 +104,12 @@ LOG_HINTS = {
     "ERRINFO_LOGON_TIMEOUT":
         "the server ended the session at its session time limit.",
 }
-# The UPN hint (#36) is no log line: failure_message adds it from the Connect account and the output
 BROKER_REDIRECT = "TargetNetAddresses"
-UPN_AFTER_REDIRECT = ("The user name is a user@domain name, which the target server behind the broker "
-                      "may not accept: use DOMAIN\\user, or the bare user name with the Domain field.")
+# UPN hint (#36): no log line identifies this failure, so failure_message adds it from the Connect
+# account, a broker redirect in the output, and the exit code.
+UPN_AFTER_REDIRECT = "UPN_AFTER_REDIRECT"
+UPN_HINT = ("The user name is a user@domain name, which the target server behind the broker "
+            "may not accept: use DOMAIN\\user, or the bare user name with the Domain field.")
 BROKER_RECONNECT_FAILED = (f"Connection lost: {BROKER_RECONNECT_ATTEMPTS} automatic reconnections "
                            "failed. Check network and VPN, then connect again.")
 # Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
@@ -235,6 +237,13 @@ class AttemptDigest:
         return "\n".join(line for line in (*self.hint_lines.values(), self.redirect_line, self.last_error) if line)
 
 
+def upn_hint_fires(exit_code: int, crashed: bool, output: str, user: str) -> bool:
+    """True when the UPN hint (UPN_AFTER_REDIRECT) applies: a user@domain name, a broker redirect in
+    the output, and exit 132 or a credentials-rejected code."""
+    return ("@" in user and BROKER_REDIRECT in output and not crashed
+            and exit_code in (132, *CREDENTIALS_REJECTED))
+
+
 def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
                     logged_on: bool = False, user: str = "") -> str | None:
     """Inline message for a finished attempt (exit code or signal, its output); None if it did not
@@ -257,9 +266,8 @@ def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = Fal
     hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)
               if not (after_logon and marker == "SSL_NOT_ALLOWED_BY_SERVER")]
     hints = [hint[0].upper() + hint[1:] for hint in hints]
-    if ("@" in user and BROKER_REDIRECT in output and not crashed
-            and exit_code in (132, *CREDENTIALS_REJECTED)):
-        hints.append(UPN_AFTER_REDIRECT)
+    if upn_hint_fires(exit_code, crashed, output, user):
+        hints.append(UPN_HINT)
     if hints or dropped:
         return "\n".join(lead + hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
@@ -857,9 +865,9 @@ class RdpLauncher(QDialog):
             self._cleanup()
             self._schedule_reconnect()
             return
+        _, user, *_ = self.reconnect or (None, "")
         message = failure_message(exit_code, crashed, self.digest.text(), lost,
-                                  logged_on=self.digest.logon_confirmed,
-                                  user=self.reconnect[1] if self.reconnect else "")
+                                  logged_on=self.digest.logon_confirmed, user=user)
         self._end_reconnect()
         if message:
             self._show_failure(message)

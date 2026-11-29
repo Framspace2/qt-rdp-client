@@ -22,9 +22,9 @@ WEAK_CHANNEL = ("The target server only accepts standard RDP security (weak chan
 REDIRECT = ("[10:00:00:002] [1:2] [INFO][com.freerdp.core.rdp] - "
             "[rdp_redirection_apply_settings]: TargetNetAddresses[0]=10.0.0.5")
 OTHER_CONNECTION = ("[10:00:00:005] [1:2] [INFO][com.freerdp.core] - "
-                    "[rdp_recv_set_error_info_data_pdu]: ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION (0x00000003)")
-IDLE_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [x]: ERRINFO_IDLE_TIMEOUT (0x00000002)"
-LOGON_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [x]: ERRINFO_LOGON_TIMEOUT (0x00000003)"
+                    "[rdp_recv_set_error_info_data_pdu]: ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION (0x00000005)")
+IDLE_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_IDLE_TIMEOUT (0x00000003)"
+LOGON_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_LOGON_TIMEOUT (0x00000004)"
 EXIT_132 = "Authentication failed: check username, domain, and password; the log shows the reason."
 CRED_154 = ("Credentials rejected: check username, domain, and password. "
             "Do not keep retrying, the account may get locked.")
@@ -116,7 +116,7 @@ class FailureMessageTest(unittest.TestCase):
                 self.assertEqual(launcher.failure_message(131, False, f"{line}\n{line}\n"), hint)
 
     def test_upn_hint_needs_all_three_conditions(self):
-        upn = launcher.UPN_AFTER_REDIRECT
+        upn = launcher.UPN_HINT
         table = [
             # exit, crashed, output, user, expected
             (132, False, f"{REDIRECT}\n", "first.last@contoso.com",
@@ -137,6 +137,29 @@ class FailureMessageTest(unittest.TestCase):
             with self.subTest(code=code, crashed=crashed, user=user, redirect=REDIRECT in output):
                 self.assertEqual(launcher.failure_message(code, crashed, output, user=user), expected)
 
+    def test_upn_hint_predicate(self):
+        upn = "first.last@contoso.com"
+        table = [
+            (132, False, f"{REDIRECT}\n", upn, True),
+            (154, False, f"{REDIRECT}\n", upn, True),
+            (134, False, f"{REDIRECT}\n", upn, True),
+            (159, False, f"{REDIRECT}\n", upn, True),
+            (154, False, f"{REDIRECT}\n", "CONTOSO\\first.last", False),
+            (154, False, f"{INFO}\n", upn, False),
+            (131, False, f"{REDIRECT}\n", upn, False),
+            (154, True, f"{REDIRECT}\n", upn, False),
+            (0, False, f"{REDIRECT}\n", upn, False),
+        ]
+        for code, crashed, output, user, expected in table:
+            with self.subTest(code=code, crashed=crashed, user=user, redirect=REDIRECT in output):
+                self.assertIs(launcher.upn_hint_fires(code, crashed, output, user), expected)
+        self.assertEqual(launcher.UPN_AFTER_REDIRECT, "UPN_AFTER_REDIRECT")
+
+    def test_upn_hint_wording_names_domain_user_and_domain_field(self):
+        message = launcher.failure_message(154, False, f"{REDIRECT}\n", user="a@contoso.com")
+        self.assertIn("DOMAIN\\user", message)
+        self.assertIn("Domain field", message)
+
     def test_upn_hint_needs_the_account_argument(self):
         self.assertEqual(launcher.failure_message(154, False, f"{REDIRECT}\n"), CRED_154)
 
@@ -144,7 +167,7 @@ class FailureMessageTest(unittest.TestCase):
         self.assertEqual(
             launcher.failure_message(132, False, f"{REDIRECT}\n{IDLE_TIMEOUT}\n", user="a@contoso.com"),
             f"{EXIT_132}\nThe server ended the session after its idle time limit.\n"
-            f"{launcher.UPN_AFTER_REDIRECT}")
+            f"{launcher.UPN_HINT}")
 
 
 class AttemptDigestTest(unittest.TestCase):
