@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from support import launcher
@@ -283,6 +284,7 @@ class FailureBoxSmokeTest(unittest.TestCase):
 
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
+        launcher.syslog.syslog.reset_mock()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         rdp = Path(tmp.name) / "source.rdp"
@@ -324,6 +326,9 @@ class JournalEntryTest(unittest.TestCase):
             # A signal number equal to a clean code is still not a Clean exit
             ((0, True, [], []), warning, "signal=0 errors=- hints=[]"),
             ((None, False, [], []), warning, "start=failed errors=- hints=[]"),
+            # Markers can contain spaces and commas: hints= runs to the end of the line
+            ((132, False, [], ["No certificate stored, automatically accepting"]), warning,
+             'exit=132 errors=- hints=["No certificate stored, automatically accepting"]'),
             ((132, False, ["ERRCONNECT_LOGON_FAILURE", "ERRINFO_IDLE_TIMEOUT"],
               ["ERRINFO_IDLE_TIMEOUT", launcher.UPN_AFTER_REDIRECT]), warning,
              'exit=132 errors=ERRCONNECT_LOGON_FAILURE,ERRINFO_IDLE_TIMEOUT '
@@ -346,6 +351,13 @@ class JournalEntryTest(unittest.TestCase):
             "ERRCONNECT_CONNECT_CANCELLED", "ERRINFO_IDLE_TIMEOUT"])
         digest.reset()
         self.assertEqual([*digest.error_names], [])
+
+
+class OpenJournalTest(unittest.TestCase):
+    def test_tag_is_rdp_launcher(self):
+        with mock.patch.object(launcher.syslog, "openlog") as openlog:
+            launcher.open_journal()
+        openlog.assert_called_once_with("rdp-launcher")
 
 
 if __name__ == "__main__":

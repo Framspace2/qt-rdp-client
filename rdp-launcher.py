@@ -188,7 +188,8 @@ def logon_confirmed(line: str, key: tuple[str, str]) -> bool:
 class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
-    Keeps the first line of each log-hint marker and the last [ERROR] line, and whether a Logon
+    Keeps the first line of each log-hint marker, the ERRCONNECT_*/ERRINFO_* names in first-seen
+    order (ADR-0011) and the last [ERROR] line, and whether a Logon
     confirmation for logon_key and a network drop were seen. FreeRDP writes INFO and below to
     stdout (block-buffered on a pipe) and WARN and above to stderr (unbuffered), so a stdout line
     can be cut at a flush with stderr lines in between: each channel keeps its partial trailing
@@ -253,12 +254,18 @@ def journal_entry(exit_code: int | None, crashed: bool, errors: list[str],
                   hints: list[str]) -> tuple[int, str]:
     """(syslog priority, line) for one finished attempt (ADR-0011): markers only, never the host,
     the account, arguments, environment or raw log lines. exit_code None: FreeRDP failed to start.
-    Info priority for a Clean exit, warning for anything else."""
+    Info priority for a Clean exit, warning for anything else.
+
+    hints are the log-hint markers whose NOTE fired in the log pane during the attempt (not only
+    those in the inline message), plus UPN_AFTER_REDIRECT when upn_hint_fires; exit hints are
+    covered by the exit code. hints= is always the last field and runs to the end of the line,
+    because markers can contain spaces and commas, so a reader must not split it on spaces."""
     if exit_code is None:
         outcome = "start=failed"
     else:
         outcome = f"signal={exit_code}" if crashed else f"exit={exit_code}"
     clean = not crashed and exit_code in CLEAN_EXITS
+    # hints= stays last and runs to the end of the line: markers can contain spaces and commas
     line = (f"{outcome} errors={','.join(errors) or '-'} "
             f"hints={json.dumps(hints, separators=(',', ':'))}")
     return (syslog.LOG_INFO if clean else syslog.LOG_WARNING), line
@@ -794,6 +801,7 @@ class RdpLauncher(QDialog):
             args = self._build_args(self.session_rdp, user, domain, password)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
+            syslog.syslog(*journal_entry(None, False, [], []))  # a failed start (ADR-0011)
             self._end_reconnect()
             self._cleanup()
             return
@@ -938,8 +946,13 @@ class RdpLauncher(QDialog):
         self.log_view.appendPlainText(message)
 
 
-def main():
+def open_journal():
+    # APP_NAME is also the journal tag: `journalctl -t rdp-launcher`
     syslog.openlog(APP_NAME)
+
+
+def main():
+    open_journal()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)

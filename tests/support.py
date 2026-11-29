@@ -5,6 +5,7 @@ import importlib.util
 import os
 import sys
 import tempfile
+from unittest import mock
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -26,3 +27,7 @@ launcher = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(launcher)
 if _binding and not launcher.QProcess.__module__.startswith(_binding):
     raise RuntimeError(f"QT_BINDING={_binding}, but the launcher loaded {launcher.QProcess.__module__}")
+
+# No test may reach the real system journal (ADR-0011): tests inspect and reset these mocks
+launcher.syslog.syslog = mock.Mock()
+launcher.syslog.openlog = mock.Mock()

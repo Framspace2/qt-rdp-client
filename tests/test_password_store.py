@@ -145,6 +145,7 @@ class FakeToolsTest(unittest.TestCase):
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
         # Settings persist in the shared XDG_CONFIG_HOME: start each test from none
+        launcher.syslog.syslog.reset_mock()
         settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
         settings.clear()
         settings.sync()
@@ -944,9 +945,7 @@ class JournalWiringTest(LauncherWindowTest):
     def setUp(self):
         super().setUp()
         self.window.reconnect_timer.setInterval(10)
-        patcher = mock.patch.object(launcher.syslog, "syslog")
-        self.journal = patcher.start()
-        self.addCleanup(patcher.stop)
+        self.journal = launcher.syslog.syslog
 
     def lines(self) -> list[tuple[int, str]]:
         return [call.args for call in self.journal.call_args_list]
@@ -978,6 +977,26 @@ class JournalWiringTest(LauncherWindowTest):
         self.window.freerdp = str(self.bin / "missing-freerdp")
         self.connect(PASSWORD, remember=False)
         self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_is_one_warning_line(self):
+        w = self.window
+        w.pass_edit.setText(PASSWORD)
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            w._connect()
+        self.assertEqual(self.warnings, ["Unable to prepare the connection:\ngone"])
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_of_a_broker_reconnect_is_one_more_line(self):
+        w = self.window
+        (self.bin / "freerdp_runs").write_text(json.dumps([
+            {"output": [LOGON_LINE, DROP_LINE], "exit": "147"}]))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and w.reconnect_timer.isActive()))
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            self.assertTrue(wait_until(lambda: w.reconnect is None))
+        self.assertEqual([line for _, line in self.lines()],
+                         ["exit=147 errors=- hints=[]", "start=failed errors=- hints=[]"])
 
     def test_each_broker_reconnect_attempt_has_its_own_line(self):
         w = self.window
