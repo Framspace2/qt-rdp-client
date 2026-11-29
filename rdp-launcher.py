@@ -150,7 +150,8 @@ def parse_rdp_file(path: Path) -> dict[str, str]:
             for line in read_rdp_lines(path) if line.count(":") >= 2}
 
 
-def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bool) -> dict[str, str]:
+def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bool,
+                      multimon: bool, dynamic: bool) -> dict[str, str]:
     """Keys of the .rdp that the GUI imposes, whatever the file says."""
     overrides = {
         # With value 0 FreeRDP skips certificate verification entirely
@@ -160,6 +161,8 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
         "autoreconnection enabled": "i:0",
         "screen mode id": f"i:{2 if fullscreen else 1}",
         "redirectclipboard": f"i:{int(clipboard)}",
+        "use multimon": f"i:{int(multimon)}",
+        "dynamic resolution": f"i:{int(dynamic)}",
     }
     if not drives:
         overrides |= {"redirectdrives": "i:0", "drivestoredirect": "s:"}
@@ -529,17 +532,22 @@ class RdpLauncher(QDialog):
         self.clipboard_chk = QCheckBox("Share clipboard")
         self.drives_chk = QCheckBox("Share drives and mounted media")
         self.media_chk = QCheckBox("Share microphone and webcam")
+        self.multimon_chk = QCheckBox("Use all monitors")
+        self.dynamic_chk = QCheckBox("Dynamic resolution")
         self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
-        for chk in (self.fullscreen_chk, self.clipboard_chk, self.drives_chk,
+        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.clipboard_chk, self.drives_chk,
                     self.media_chk, self.cert_chk):
             opts_layout.addWidget(chk)
 
         scale_layout = QHBoxLayout()
+        self.follow_display_chk = QCheckBox("Follow display scale")
+        self.follow_display_chk.toggled.connect(lambda follow: self.scale_spin.setEnabled(not follow))
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(100, 500)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
-        scale_layout.addWidget(QLabel("Desktop scale:"))
+        scale_layout.addWidget(self.follow_display_chk)
+        scale_layout.addWidget(QLabel("Fixed scale:"))
         scale_layout.addWidget(self.scale_spin)
         scale_layout.addStretch(1)
         opts_layout.addLayout(scale_layout)
@@ -598,6 +606,8 @@ class RdpLauncher(QDialog):
         self.user_edit.setText(s.value("last_user", ""))
         self.domain_edit.setText(s.value("last_domain", ""))
         self.scale_spin.setValue(s.value("scale", 120, type=int))
+        self.follow_display_chk.setChecked(s.value("follow_display", True, type=bool))
+        self.scale_spin.setEnabled(not self.follow_display_chk.isChecked())
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
         self.remember_chk.setChecked(s.value("remember_password", False, type=bool))
@@ -647,6 +657,8 @@ class RdpLauncher(QDialog):
         # Initial state from the file; for drives and microphone the last saved choice wins
         s = self.settings
         self.fullscreen_chk.setChecked(p.get("screen mode id") == "2")
+        self.multimon_chk.setChecked(p.get("use multimon") == "1")
+        self.dynamic_chk.setChecked(p.get("dynamic resolution") == "1")
         self.drives_chk.setChecked(s.value(
             "share_drives",
             p.get("redirectdrives") == "1" or bool(p.get("drivestoredirect")), type=bool))
@@ -708,7 +720,8 @@ class RdpLauncher(QDialog):
 
     def _session_overrides(self) -> dict[str, str]:
         return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
-                                 self.drives_chk.isChecked(), self.media_chk.isChecked())
+                                 self.drives_chk.isChecked(), self.media_chk.isChecked(),
+                                 self.multimon_chk.isChecked(), self.dynamic_chk.isChecked())
 
     def _build_args(self, rdp: Path, user: str, domain: str, password: str) -> list[str]:
         args = [str(rdp), f"/u:{user}"]
@@ -729,7 +742,7 @@ class RdpLauncher(QDialog):
             # The session window gets the launcher's app_id, so the desktop groups it with the launcher
             f"/wm-class:{APP_NAME}",
         ]
-        if self.scale_spin.value() != 100:
+        if not self.follow_display_chk.isChecked():
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
         return args + shlex.split(self.extra_edit.text())
 
@@ -811,6 +824,7 @@ class RdpLauncher(QDialog):
         s.setValue("last_user", user)
         s.setValue("last_domain", domain)
         s.setValue("scale", self.scale_spin.value())
+        s.setValue("follow_display", self.follow_display_chk.isChecked())
         s.setValue("clipboard", self.clipboard_chk.isChecked())
         s.setValue("cert_ignore", self.cert_chk.isChecked())
         s.setValue("share_drives", self.drives_chk.isChecked())

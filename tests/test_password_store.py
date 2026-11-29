@@ -1031,5 +1031,78 @@ class JournalWiringTest(LauncherWindowTest):
             self.assertNotIn(secret, line)
 
 
+class DisplayOptionsWindowTest(LauncherWindowTest):
+    """Follow display, all monitors and dynamic resolution (#48)."""
+
+    def window_with(self, rdp_text: str = "full address:s:host.invalid\n"):
+        rdp = self.bin / "other.rdp"
+        rdp.write_text(rdp_text, encoding="utf-8")
+        window = launcher.RdpLauncher(str(rdp))
+        self.addCleanup(window.deleteLater)
+        return window
+
+    def test_follow_display_is_default_and_passes_no_scale_desktop(self):
+        w = self.window
+        self.assertTrue(w.follow_display_chk.isChecked())
+        self.assertFalse(w.scale_spin.isEnabled())
+        self.connect(PASSWORD, remember=False)
+        self.assertIsNone(self.freerdp_arg("/scale-desktop:"))
+
+    def test_fixed_scale_passes_scale_desktop_for_every_value_including_100(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        self.assertTrue(w.scale_spin.isEnabled())
+        self.assertEqual(w.scale_spin.minimum(), 100)
+        for value in (100, 150):
+            with self.subTest(value=value):
+                w.scale_spin.setValue(value)
+                self.connect(PASSWORD, remember=False)
+                self.assertEqual(self.freerdp_arg("/scale-desktop:"), str(value))
+
+    def test_choice_is_remembered_across_restarts(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        w.scale_spin.setValue(140)
+        self.connect(PASSWORD, remember=False)
+        again = self.window_with()
+        self.assertFalse(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 140)
+        self.assertTrue(again.scale_spin.isEnabled())
+
+    def test_scale_saved_by_earlier_version_does_not_untick_follow_display(self):
+        settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
+        settings.setValue("scale", 120)
+        settings.sync()
+        again = self.window_with()
+        self.assertTrue(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 120)
+        self.assertFalse(again.scale_spin.isEnabled())
+
+    def test_monitor_and_resolution_boxes_take_the_source_file_and_are_not_remembered(self):
+        on = self.window_with("full address:s:host.invalid\nuse multimon:i:1\ndynamic resolution:i:1\n")
+        self.assertTrue(on.multimon_chk.isChecked())
+        self.assertTrue(on.dynamic_chk.isChecked())
+        off = self.window_with("full address:s:host.invalid\nuse multimon:i:2\n")
+        self.assertFalse(off.multimon_chk.isChecked())
+        self.assertFalse(off.dynamic_chk.isChecked())
+        on.multimon_chk.setChecked(False)
+        on.user_edit.setText("CONTOSO\\First.Last")
+        on.pass_edit.setText(PASSWORD)
+        on._connect()
+        self.assertTrue(wait_until(lambda: not on._running()))
+        again = self.window_with("full address:s:host.invalid\nuse multimon:i:1\n")
+        self.assertTrue(again.multimon_chk.isChecked())
+
+    def test_checkboxes_reach_the_session_overrides(self):
+        w = self.window_with()
+        w.multimon_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:1", "i:0"))
+        w.multimon_chk.setChecked(False)
+        w.dynamic_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:0", "i:1"))
+
+
 if __name__ == "__main__":
     unittest.main()
