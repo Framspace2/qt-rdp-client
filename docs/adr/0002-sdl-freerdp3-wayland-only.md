@@ -1,6 +1,6 @@
 # ADR-0002: Drive sdl-freerdp3 only, on Plasma Wayland only
 
-- Status: accepted (decision recorded; implementation pending)
+- Status: accepted (implemented in #13)
 - Date: 2026-11-27
 - Decision ticket: [#4](https://github.com/Framspace2/qt-rdp-client/issues/4)
 

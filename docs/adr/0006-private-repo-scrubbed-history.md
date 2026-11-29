@@ -1,6 +1,6 @@
 # ADR-0006: The repo stays private, but company names are removed from the tree and the history
 
-- Status: accepted (decision recorded; implementation pending)
+- Status: accepted (tree de-identified in the spec #12 delivery; history rewrite and force-push pending in #18)
 - Date: 2026-11-27
 - Decision ticket: [#9](https://github.com/Framspace2/qt-rdp-client/issues/9)
 

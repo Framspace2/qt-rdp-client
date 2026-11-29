@@ -1,6 +1,6 @@
 # ADR-0005: The launcher reaches the Secret Service through `secret-tool`
 
-- Status: accepted (decision recorded; implementation pending)
+- Status: accepted (implemented in #16)
 - Date: 2026-11-27
 - Decision ticket: [#10](https://github.com/Framspace2/qt-rdp-client/issues/10)
 - Builds on: [ADR-0004](0004-saved-password-per-account.md) (what is remembered, and when)
