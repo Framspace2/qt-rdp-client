@@ -251,8 +251,9 @@ def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = Fal
 
 def network_lost(exit_code: int, crashed: bool, digest: AttemptDigest, attempts: int) -> bool:
     """True when a finished attempt lost the network (ADR-0009): a session with a Logon
-    confirmation dropped, or a broker reconnect (attempts made so far in the series) found no network."""
-    if crashed or password_unusable(exit_code):
+    confirmation dropped, or a broker reconnect (attempts made so far in the series) found no network.
+    A clean exit never counts, even with the Network disconnect line: Right Shift+D logs it too (#26)."""
+    if crashed or password_unusable(exit_code) or exit_code in CLEAN_EXITS:
         return False
     if digest.logon_confirmed:
         return digest.network_drop

@@ -712,8 +712,18 @@ class BrokerReconnectTest(LauncherWindowTest):
                 self.run_series(((LOGON_LINE,), code))
                 self.assertEqual(len(self.launches()), 1)
 
+    def test_hotkey_disconnect_with_drop_line_is_not_retried(self):
+        # Right Shift+D exits 145 and logs the Network disconnect line too (#26)
+        for code in ("0", "145"):
+            with self.subTest(code=code):
+                (self.bin / "freerdp_launches").unlink(missing_ok=True)
+                self.run_series(((LOGON_LINE, DROP_LINE), code), ((LOGON_LINE,), "0"))
+                self.assertEqual(len(self.launches()), 1)
+                self.assertIsNone(self.message())
+                self.assertNotIn("Reconnecting through the broker", self.window.log_view.toPlainText())
+
     def test_lasting_outage_gives_up_after_three_attempts(self):
-        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), "141"), ((), "147"), ((DROP_LINE,), "0"),
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), "141"), ((), "147"), ((DROP_LINE,), "147"),
                         ((LOGON_LINE,), "0"))
         self.assertEqual(len(self.launches()), 4)
         self.assertEqual(self.message(), launcher.BROKER_RECONNECT_FAILED)
