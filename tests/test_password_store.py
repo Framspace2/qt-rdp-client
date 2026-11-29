@@ -293,12 +293,12 @@ class LauncherWindowTest(FakeToolsTest):
         self.window.user_edit.setText("CONTOSO\\First.Last")
 
     def connect(self, password: str, remember: bool, freerdp_exit: str = "0", typed_midway: str = "",
-                output: tuple[str, ...] = ()):
-        """Connect and wait for the attempt to end; the fake FreeRDP writes the output chunks, and
+                output: tuple[str, ...] = (), window=None):
+        """Connect (the setUp window unless one is given) and wait for the attempt to end; the fake FreeRDP writes the output chunks, and
         typed_midway is typed into the password field while it runs, before it exits."""
         (self.bin / "freerdp_exit").write_text(freerdp_exit)
         (self.bin / "freerdp_output").write_text(json.dumps(list(output)))
-        w = self.window
+        w = window or self.window
         w.remember_chk.setChecked(remember)
         w.pass_edit.setText(password)
         hold = self.bin / "freerdp_hold"
@@ -311,6 +311,16 @@ class LauncherWindowTest(FakeToolsTest):
             hold.unlink()
         # The session's end starts store/clear synchronously: both idle means the attempt is over
         self.assertTrue(wait_until(lambda: not w.passwords.running and not w._running()))
+
+    def reopen(self, rdp_text: str | None = None):
+        """A new launcher window on the same (isolated) QSettings: a restart, on a source .rdp
+        with the given text when there is one."""
+        rdp = self.bin / "source.rdp"
+        if rdp_text is not None:
+            rdp.write_text(rdp_text, encoding="utf-8")
+        w = launcher.RdpLauncher(str(rdp))
+        self.addCleanup(w.deleteLater)
+        return w
 
     def ops(self) -> list[str]:
         return [call["argv"][0] for call in self.calls()]
@@ -569,12 +579,6 @@ class SavedPasswordFlagTest(LauncherWindowTest):
     removed by a successful clear or an empty lookup; the wallet is not read before Connect."""
 
     PLACEHOLDER = "Saved password — leave empty to use it"
-
-    def reopen(self):
-        """A new launcher window on the same (isolated) QSettings: a restart."""
-        w = launcher.RdpLauncher(str(self.bin / "source.rdp"))
-        self.addCleanup(w.deleteLater)
-        return w
 
     def store_typed_password(self):
         self.connect(PASSWORD, remember=True, output=(LOGON_LINE,))
@@ -1029,6 +1033,91 @@ class JournalWiringTest(LauncherWindowTest):
         for secret in ("host.invalid", "first.last", "contoso", "CONTOSO", PASSWORD, "/p:", "/v:",
                        "/gfx", "my-extra-flag", "FREERDP_ARGS", "10.0.0.5"):
             self.assertNotIn(secret, line)
+
+
+class DisplayOptionsWindowTest(LauncherWindowTest):
+    """Follow display, all monitors and dynamic resolution (#48)."""
+
+    def test_follow_display_is_default_and_passes_no_scale_desktop(self):
+        w = self.window
+        self.assertTrue(w.follow_display_chk.isChecked())
+        self.assertFalse(w.scale_spin.isEnabled())
+        self.connect(PASSWORD, remember=False)
+        self.assertIsNone(self.freerdp_arg("/scale-desktop:"))
+
+    def test_fixed_scale_passes_scale_desktop_for_every_value_including_100(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        self.assertTrue(w.scale_spin.isEnabled())
+        self.assertEqual(w.scale_spin.minimum(), 100)
+        for value in (100, 150):
+            with self.subTest(value=value):
+                w.scale_spin.setValue(value)
+                self.connect(PASSWORD, remember=False)
+                self.assertEqual(self.freerdp_arg("/scale-desktop:"), str(value))
+
+    def test_choice_is_remembered_across_restarts(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        w.scale_spin.setValue(140)
+        self.connect(PASSWORD, remember=False)
+        again = self.reopen()
+        self.assertFalse(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 140)
+        self.assertTrue(again.scale_spin.isEnabled())
+
+    def test_scale_saved_by_earlier_version_does_not_untick_follow_display(self):
+        settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
+        settings.setValue("scale", 120)
+        settings.sync()
+        again = self.reopen()
+        self.assertTrue(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 120)
+        self.assertFalse(again.scale_spin.isEnabled())
+
+    def test_monitor_and_resolution_boxes_take_the_source_file_and_are_not_remembered(self):
+        on = self.reopen("full address:s:host.invalid\nuse multimon:i:1\ndynamic resolution:i:1\n")
+        self.assertTrue(on.multimon_chk.isChecked())
+        self.assertTrue(on.dynamic_chk.isChecked())
+        off = self.reopen("full address:s:host.invalid\nuse multimon:i:2\n")
+        self.assertFalse(off.multimon_chk.isChecked())
+        self.assertFalse(off.dynamic_chk.isChecked())
+        on.multimon_chk.setChecked(False)
+        on.user_edit.setText("CONTOSO\\First.Last")
+        self.connect(PASSWORD, remember=False, window=on)
+        again = self.reopen("full address:s:host.invalid\nuse multimon:i:1\n")
+        self.assertTrue(again.multimon_chk.isChecked())
+
+    def test_unticking_and_reticking_follow_display(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        self.assertTrue(w.scale_spin.isEnabled())
+        w.follow_display_chk.setChecked(True)
+        self.assertFalse(w.scale_spin.isEnabled())
+        self.connect(PASSWORD, remember=False)
+        self.assertIsNone(self.freerdp_arg("/scale-desktop:"))
+
+    def test_dynamic_resolution_value_other_than_1_leaves_it_unticked(self):
+        w = self.reopen("full address:s:host.invalid\ndynamic resolution:i:2\n")
+        self.assertFalse(w.dynamic_chk.isChecked())
+
+    def test_dynamic_resolution_is_not_remembered(self):
+        on = self.reopen("full address:s:host.invalid\ndynamic resolution:i:1\n")
+        on.dynamic_chk.setChecked(False)
+        on.user_edit.setText("CONTOSO\\First.Last")
+        self.connect(PASSWORD, remember=False, window=on)
+        again = self.reopen("full address:s:host.invalid\ndynamic resolution:i:1\n")
+        self.assertTrue(again.dynamic_chk.isChecked())
+
+    def test_checkboxes_reach_the_session_overrides(self):
+        w = self.reopen()
+        w.multimon_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:1", "i:0"))
+        w.multimon_chk.setChecked(False)
+        w.dynamic_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:0", "i:1"))
 
 
 if __name__ == "__main__":
