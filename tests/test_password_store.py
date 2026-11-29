@@ -48,6 +48,8 @@ if sys.argv[1:] == ["--version"]:
     print("This is FreeRDP version 3.33.1")
     sys.exit(0)
 (here / "freerdp_args").write_text(os.environ.get("FREERDP_ARGS", ""))
+with open(here / "freerdp_krb5", "a") as log:
+    log.write(json.dumps({{k: os.environ.get(k) for k in ("KRB5_CONFIG", "KRB5CCNAME")}}) + "\\n")
 with open(here / "freerdp_launches", "a") as log:
     log.write(json.dumps(os.environ.get("FREERDP_ARGS", "")) + "\\n")
 output = json.loads((here / "freerdp_output").read_text())
@@ -695,6 +697,10 @@ class BrokerReconnectTest(LauncherWindowTest):
         log = self.bin / "freerdp_launches"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def krb5_envs(self) -> list[dict]:
+        log = self.bin / "freerdp_krb5"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
     def message(self) -> str | None:
         w = self.window
         return w.failure_label.text() if not w.failure_box.isHidden() else None
@@ -709,6 +715,23 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.assertIn("Reconnecting through the broker (1 of 3)", self.window.log_view.toPlainText())
         self.assertEqual(self.window.reconnect_attempts, 0)
         self.assert_password_never_on_argv_or_env(PASSWORD)
+
+    def test_every_launch_forces_ntlm_and_names_the_window_before_extra_arguments(self):
+        self.window.extra_edit.setText("/extra-marker")
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        launches = self.launches()
+        self.assertEqual(len(launches), 2)
+        for args in launches:
+            lines = args.split("\n")
+            for own in ("/auth-pkg-list:!kerberos,!u2u", f"/wm-class:{launcher.APP_NAME}"):
+                self.assertEqual(lines.count(own), 1, lines)
+                self.assertLess(lines.index(own), lines.index("/extra-marker"))
+
+    def test_every_launch_keeps_the_krb5_backstop_environment(self):
+        os.environ["KRB5CCNAME"] = "FILE:/tmp/ccache-from-the-user"
+        self.addCleanup(os.environ.pop, "KRB5CCNAME", None)
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        self.assertEqual(self.krb5_envs(), [{"KRB5_CONFIG": "/dev/null", "KRB5CCNAME": None}] * 2)
 
     def test_drop_before_logon_is_not_retried(self):
         self.run_series(((DROP_LINE,), "147"))

@@ -13,7 +13,7 @@ Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plu
 - Never modify the source .rdp; apply GUI choices as session overrides in a session .rdp (0600, in `$XDG_RUNTIME_DIR`) and delete it in `_cleanup`. (Why: the source file belongs to the user and may be re-downloaded from the RDS feed; the session file may hold redirection choices that must not persist.)
 - Keep `-multitransport` in the FreeRDP arguments. (Why: with multitransport the RDS broker sends RDSTLS credentials that the target server rejects, and the user lands on the Windows login screen.)
 - Keep `authentication level` overridden to `i:2`. (Why: value 0 makes FreeRDP skip server certificate verification entirely.)
-- Launch FreeRDP with `KRB5_CONFIG=/dev/null`, `KRB5CCNAME` unset, and stdin closed. (Why: Kerberos fails anyway because the realm would be the NetBIOS name, so this makes the NTLM fallback immediate; closed stdin makes any FreeRDP prompt fail fast instead of hanging the GUI.)
+- Pass `/auth-pkg-list:!kerberos,!u2u` to force NTLM, and launch FreeRDP with `KRB5_CONFIG=/dev/null`, `KRB5CCNAME` unset, and stdin closed. (Why: the list makes the Negotiate SSP skip both Kerberos entries, so no KDC traffic or extra bad-password events; the KRB5 environment alone does not disable Kerberos, so it stays only as a backstop if the list is not in effect, see ADR-0012; closed stdin makes any FreeRDP prompt fail fast instead of hanging the GUI.)
 - New failure explanations go into `EXIT_HINTS` / `LOG_HINTS` as hints. Hints explain failures and leave connection behavior unchanged. (Why: users can then act on a failure without reading the raw FreeRDP log.)
 
 ## Shared background
