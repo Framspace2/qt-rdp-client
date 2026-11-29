@@ -311,5 +311,42 @@ class FailureBoxSmokeTest(unittest.TestCase):
         self.assertTrue(w.failure_box.isHidden())
 
 
+class JournalEntryTest(unittest.TestCase):
+    """ADR-0011: one attempt's outcome -> (syslog priority, line), markers only."""
+
+    def test_table(self):
+        info, warning = launcher.syslog.LOG_INFO, launcher.syslog.LOG_WARNING
+        table = [
+            ((0, False, [], []), info, "exit=0 errors=- hints=[]"),
+            ((145, False, [], []), info, "exit=145 errors=- hints=[]"),
+            ((131, False, [], []), warning, "exit=131 errors=- hints=[]"),
+            ((9, True, [], []), warning, "signal=9 errors=- hints=[]"),
+            # A signal number equal to a clean code is still not a Clean exit
+            ((0, True, [], []), warning, "signal=0 errors=- hints=[]"),
+            ((None, False, [], []), warning, "start=failed errors=- hints=[]"),
+            ((132, False, ["ERRCONNECT_LOGON_FAILURE", "ERRINFO_IDLE_TIMEOUT"],
+              ["ERRINFO_IDLE_TIMEOUT", launcher.UPN_AFTER_REDIRECT]), warning,
+             'exit=132 errors=ERRCONNECT_LOGON_FAILURE,ERRINFO_IDLE_TIMEOUT '
+             'hints=["ERRINFO_IDLE_TIMEOUT","UPN_AFTER_REDIRECT"]'),
+        ]
+        for args, priority, line in table:
+            with self.subTest(args=args):
+                self.assertEqual(launcher.journal_entry(*args), (priority, line))
+
+    def test_digest_collects_error_names_from_full_output_in_first_appearance_order(self):
+        digest = launcher.AttemptDigest()
+        digest.feed("[ERROR][x] - ERRCONNECT_LOGON_FAILURE\n"
+                    "[INFO][x] - ERRINFO_RPC_INITIATED_DISCONNECT (0x1)\n"
+                    "[INFO][x] - ERRCONNECT_LOGON_FAILURE again\n"
+                    "[ERROR][x] - ERRCONNECT_CONNECT_CANCELLED\n", "stdout")
+        digest.feed("ERRINFO_IDLE_TIMEOUT", "stderr")
+        digest.finish()
+        self.assertEqual([*digest.error_names], [
+            "ERRCONNECT_LOGON_FAILURE", "ERRINFO_RPC_INITIATED_DISCONNECT",
+            "ERRCONNECT_CONNECT_CANCELLED", "ERRINFO_IDLE_TIMEOUT"])
+        digest.reset()
+        self.assertEqual([*digest.error_names], [])
+
+
 if __name__ == "__main__":
     unittest.main()

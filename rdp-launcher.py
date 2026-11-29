@@ -12,12 +12,14 @@ Usage:
     python3 rdp-launcher.py [file.rdp]
 """
 
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import syslog
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -105,6 +107,7 @@ LOG_HINTS = {
         "the server ended the session at its session time limit.",
 }
 BROKER_REDIRECT = "TargetNetAddresses"
+ERROR_NAME = re.compile(r"\bERR(?:CONNECT|INFO)_[A-Z0-9_]+")
 # UPN hint (#36): no log line identifies this failure, so failure_message adds it from the Connect
 # account, a broker redirect in the output, and the exit code.
 UPN_AFTER_REDIRECT = "UPN_AFTER_REDIRECT"
@@ -205,6 +208,7 @@ class AttemptDigest:
         self.last_error = ""
         self.redirect_line = ""
         self.network_drop = False
+        self.error_names: dict[str, None] = {}
 
     def feed(self, chunk: str, channel: str) -> list[str]:
         """Add a read of one output channel (one of CHANNELS); returns the log-hint markers seen
@@ -223,6 +227,7 @@ class AttemptDigest:
         line = line.strip()
         new = [marker for marker in log_hint_markers(line) if marker not in self.hint_lines]
         self.hint_lines |= dict.fromkeys(new, line)
+        self.error_names |= dict.fromkeys(ERROR_NAME.findall(line))
         if "[ERROR]" in line:
             self.last_error = line
         if NETWORK_DROP in line:
@@ -242,6 +247,21 @@ def upn_hint_fires(exit_code: int, crashed: bool, output: str, user: str) -> boo
     the output, and exit 132 or a credentials-rejected code."""
     return ("@" in user and BROKER_REDIRECT in output and not crashed
             and exit_code in (132, *CREDENTIALS_REJECTED))
+
+
+def journal_entry(exit_code: int | None, crashed: bool, errors: list[str],
+                  hints: list[str]) -> tuple[int, str]:
+    """(syslog priority, line) for one finished attempt (ADR-0011): markers only, never the host,
+    the account, arguments, environment or raw log lines. exit_code None: FreeRDP failed to start.
+    Info priority for a Clean exit, warning for anything else."""
+    if exit_code is None:
+        outcome = "start=failed"
+    else:
+        outcome = f"signal={exit_code}" if crashed else f"exit={exit_code}"
+    clean = not crashed and exit_code in CLEAN_EXITS
+    line = (f"{outcome} errors={','.join(errors) or '-'} "
+            f"hints={json.dumps(hints, separators=(',', ':'))}")
+    return (syslog.LOG_INFO if clean else syslog.LOG_WARNING), line
 
 
 def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
@@ -857,6 +877,11 @@ class RdpLauncher(QDialog):
             if key := self.session_key:
                 self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
             self.pass_edit.clear()
+        _, user, *_ = self.reconnect or (None, "")
+        hints = [*self.digest.hint_lines]
+        if upn_hint_fires(exit_code, crashed, self.digest.text(), user):
+            hints.append(UPN_AFTER_REDIRECT)
+        syslog.syslog(*journal_entry(exit_code, crashed, [*self.digest.error_names], hints))
         if self.digest.logon_confirmed:
             self.reconnect_attempts = 0  # the session was up: a later drop starts a new series
         lost = bool(self.reconnect) and network_lost(exit_code, crashed, self.digest,
@@ -865,7 +890,6 @@ class RdpLauncher(QDialog):
             self._cleanup()
             self._schedule_reconnect()
             return
-        _, user, *_ = self.reconnect or (None, "")
         message = failure_message(exit_code, crashed, self.digest.text(), lost,
                                   logged_on=self.digest.logon_confirmed, user=user)
         self._end_reconnect()
@@ -877,6 +901,7 @@ class RdpLauncher(QDialog):
     def _process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._log(f"Unable to start {self.freerdp}: {self.process.errorString()}")
+            syslog.syslog(*journal_entry(None, False, [], []))
             self._end_reconnect()
             self._cleanup()
 
@@ -914,6 +939,7 @@ class RdpLauncher(QDialog):
 
 
 def main():
+    syslog.openlog(APP_NAME)
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)
