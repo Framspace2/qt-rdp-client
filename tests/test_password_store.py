@@ -874,3 +874,53 @@ class BrokerReconnectTest(LauncherWindowTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UsernameAndHintsWindowTest(LauncherWindowTest):
+    REDIRECT = ("[12:00:00:000] [1234:5678] [INFO][com.freerdp.core.rdp] - "
+                "[rdp_redirection_apply_settings]: TargetNetAddresses[0]=10.0.0.5\n")
+    IDLE = "[12:00:00:001] [1234:5678] [INFO][com.freerdp.core] - [x]: ERRINFO_IDLE_TIMEOUT (0x00000002)\n"
+
+    def message(self) -> str | None:
+        w = self.window
+        return w.failure_label.text() if not w.failure_box.isHidden() else None
+
+    def test_username_placeholder_suggests_domain_user_without_at(self):
+        placeholder = self.window.user_edit.placeholderText()
+        self.assertIn("DOMAIN\\user", placeholder)
+        self.assertIn("bare user name", placeholder)
+        self.assertNotIn("@", placeholder)
+
+    def test_upn_reaches_freerdp_as_typed_and_keeps_account_identity(self):
+        w = self.window
+        w.user_edit.setText("first.last@contoso.com")
+        w.domain_edit.setText("CONTOSO")
+        self.connect(PASSWORD, remember=True, output=(self.REDIRECT,
+                     LOG_PREFIX + "Logon Info V2 [CONTOSO\\first.last [3]]\n"))
+        self.assertEqual(self.freerdp_arg("/u:"), "first.last@contoso.com")
+        self.assertIsNone(self.freerdp_arg("/d:"))
+        self.assertEqual(self.ops(), ["store"])  # the Logon confirmation matched the part before @
+        self.assertEqual(launcher.account_key("first.last@contoso.com", ""), ("", "first.last@contoso.com"))
+
+    def test_upn_hint_shown_for_upn_after_redirect_and_credentials_exit(self):
+        self.window.user_edit.setText("first.last@contoso.com")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertTrue(self.message().endswith(launcher.UPN_AFTER_REDIRECT))
+        self.window.user_edit.setText("CONTOSO\\first.last")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertNotIn(launcher.UPN_AFTER_REDIRECT, self.message())
+
+    def test_errinfo_hint_changes_no_saved_password_decision(self):
+        # Same exit code and output without the ERRINFO line gives the same wallet operations
+        for code, typed, output, expected in [
+            ("134", "", (), ["lookup", "clear"]),
+            ("0", PASSWORD, (LOGON_LINE,), ["store"]),
+        ]:
+            for extra in ((), (self.IDLE,)):
+                with self.subTest(code=code, errinfo=bool(extra)):
+                    (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                    self.behave(lookup_stdout=SAVED)
+                    self.connect(typed, remember=True, freerdp_exit=code, output=output + extra)
+                    self.assertEqual(self.ops(), expected)
+                    if extra and code == "134":
+                        self.assertEqual(self.message().count("idle time limit"), 1)

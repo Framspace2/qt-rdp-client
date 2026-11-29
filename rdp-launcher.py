@@ -97,7 +97,17 @@ LOG_HINTS = {
         "\"HOST IDENTIFICATION\" warnings in the log are expected this time only.",
     "[CommandLineParseArgumentsA]: Failed at index":
         "FreeRDP could not parse an argument: check \"Extra arguments\".",
+    "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION":
+        "another connection to the same account took over the session.",
+    "ERRINFO_IDLE_TIMEOUT":
+        "the server ended the session after its idle time limit.",
+    "ERRINFO_LOGON_TIMEOUT":
+        "the server ended the session at its session time limit.",
 }
+# The UPN hint (#36) is no log line: failure_message adds it from the Connect account and the output
+BROKER_REDIRECT = "TargetNetAddresses"
+UPN_AFTER_REDIRECT = ("The user name is a user@domain name, which the target server behind the broker "
+                      "may not accept: use DOMAIN\\user, or the bare user name with the Domain field.")
 BROKER_RECONNECT_FAILED = (f"Connection lost: {BROKER_RECONNECT_ATTEMPTS} automatic reconnections "
                            "failed. Check network and VPN, then connect again.")
 # Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
@@ -191,6 +201,7 @@ class AttemptDigest:
         self.carry = dict.fromkeys(self.CHANNELS, "")
         self.hint_lines: dict[str, str] = {}
         self.last_error = ""
+        self.redirect_line = ""
         self.network_drop = False
 
     def feed(self, chunk: str, channel: str) -> list[str]:
@@ -214,22 +225,26 @@ class AttemptDigest:
             self.last_error = line
         if NETWORK_DROP in line:
             self.network_drop = True
+        if BROKER_REDIRECT in line and not self.redirect_line:
+            self.redirect_line = line
         if self.logon_key and logon_confirmed(line, self.logon_key):
             self.logon_confirmed = True
         return new
 
     def text(self) -> str:
-        return "\n".join(line for line in (*self.hint_lines.values(), self.last_error) if line)
+        return "\n".join(line for line in (*self.hint_lines.values(), self.redirect_line, self.last_error) if line)
 
 
 def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
-                    logged_on: bool = False) -> str | None:
+                    logged_on: bool = False, user: str = "") -> str | None:
     """Inline message for a finished attempt (exit code or signal, its output); None if it did not
     fail. lost: the attempt ended a broker reconnect series that ran out of attempts (ADR-0009),
     which leads the message even after a clean exit. logged_on: the attempt had a Logon
     confirmation. After logon (lost or logged_on) the weak-channel note is left out, since it
     fires on successful sessions too, and exit 147 says the session dropped (logged_on) or
-    nothing beyond the lead (lost) instead of its startup hint; other hints are unchanged."""
+    nothing beyond the lead (lost) instead of its startup hint; other hints are unchanged.
+    user: the Connect account's username; with a broker redirect in the output and exit 132 or a
+    credentials-rejected code, a user@domain name adds the UPN hint last."""
     lead = [BROKER_RECONNECT_FAILED] if lost else []
     if not crashed and exit_code in CLEAN_EXITS:
         return "\n".join(lead) or None
@@ -242,6 +257,9 @@ def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = Fal
     hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)
               if not (after_logon and marker == "SSL_NOT_ALLOWED_BY_SERVER")]
     hints = [hint[0].upper() + hint[1:] for hint in hints]
+    if ("@" in user and BROKER_REDIRECT in output and not crashed
+            and exit_code in (132, *CREDENTIALS_REJECTED)):
+        hints.append(UPN_AFTER_REDIRECT)
     if hints or dropped:
         return "\n".join(lead + hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
@@ -454,7 +472,7 @@ class RdpLauncher(QDialog):
         self.host_label = QLabel("—")
         self.host_label.setStyleSheet("font-weight: bold;")
         self.user_edit = QLineEdit()
-        self.user_edit.setPlaceholderText("first.last  (or user@domain.com)")
+        self.user_edit.setPlaceholderText("DOMAIN\\user  (or a bare user name)")
         self.pass_edit = QLineEdit()
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.domain_edit = QLineEdit()
@@ -840,7 +858,8 @@ class RdpLauncher(QDialog):
             self._schedule_reconnect()
             return
         message = failure_message(exit_code, crashed, self.digest.text(), lost,
-                                  logged_on=self.digest.logon_confirmed)
+                                  logged_on=self.digest.logon_confirmed,
+                                  user=self.reconnect[1] if self.reconnect else "")
         self._end_reconnect()
         if message:
             self._show_failure(message)
