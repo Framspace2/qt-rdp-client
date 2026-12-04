@@ -132,6 +132,14 @@ def find_freerdp() -> str | None:
     return path if match and int(match[1]) >= 3 else None
 
 
+def freerdp_command(freerdp: str, stdbuf: str | None) -> tuple[str, list[str]]:
+    """Program and arguments that start FreeRDP. WLog writes INFO lines to stdout, which is
+    block-buffered on a pipe; through `stdbuf -oL` it is line-buffered, so the Logon confirmation
+    reaches the launcher when FreeRDP logs it, not when FreeRDP exits (ADR-0008, #32)."""
+    args = ["/args-from:env:FREERDP_ARGS"]
+    return (stdbuf, ["-oL", freerdp, *args]) if stdbuf else (freerdp, args)
+
+
 def read_rdp_lines(path: Path) -> list[str]:
     """Non-empty lines of a .rdp file: UTF-16 if there is a BOM (mstsc), UTF-8 otherwise."""
     raw = path.read_bytes()
@@ -861,7 +869,10 @@ class RdpLauncher(QDialog):
         env.insert("KRB5_CONFIG", "/dev/null")
         env.remove("KRB5CCNAME")
         self.process.setProcessEnvironment(env)
-        self.process.start(self.freerdp, ["/args-from:env:FREERDP_ARGS"])
+        # A FreeRDP that cannot run is started directly: through stdbuf it would end as exit 127
+        # instead of failing to start
+        stdbuf = shutil.which("stdbuf") if os.access(self.freerdp, os.X_OK) else None
+        self.process.start(*freerdp_command(self.freerdp, stdbuf))
         # stdin closed: any FreeRDP prompt fails immediately instead of hanging
         self.process.closeWriteChannel()
         self.pass_edit.clear()
