@@ -325,6 +325,11 @@ class LauncherWindowTest(FakeToolsTest):
     def ops(self) -> list[str]:
         return [call["argv"][0] for call in self.calls()]
 
+    def freerdp_args(self) -> list[str]:
+        args = self.bin / "freerdp_args"
+        self.assertTrue(args.exists(), "FreeRDP was never started")
+        return args.read_text().split("\n")
+
     def freerdp_arg(self, prefix: str) -> str | None:
         args = self.bin / "freerdp_args"
         if not args.exists():
@@ -1118,6 +1123,52 @@ class DisplayOptionsWindowTest(LauncherWindowTest):
         w.dynamic_chk.setChecked(True)
         overrides = w._session_overrides()
         self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:0", "i:1"))
+
+
+class LowBandwidthLookWindowTest(LauncherWindowTest):
+    """Low bandwidth look and the Extra arguments example (#49)."""
+
+    LOOK = ("-menu-anims", "-aero", "-themes", "-window-drag")
+
+    def test_look_is_unticked_by_default_and_remembered_across_restarts(self):
+        self.assertFalse(self.window.look_chk.isChecked())
+        self.assertEqual(self.window.look_chk.text(), "Low bandwidth look")
+        self.window.look_chk.setChecked(True)
+        self.connect(PASSWORD, remember=False)
+        self.assertTrue(self.reopen().look_chk.isChecked())
+        self.window.look_chk.setChecked(False)
+        self.connect(PASSWORD, remember=False)
+        self.assertFalse(self.reopen().look_chk.isChecked())
+
+    def test_ticked_look_passes_its_options_before_extra_arguments(self):
+        self.window.look_chk.setChecked(True)
+        self.window.extra_edit.setText("/extra-marker")
+        self.connect(PASSWORD, remember=False)
+        args = self.freerdp_args()
+        for option in self.LOOK:
+            self.assertEqual(args.count(option), 1, args)
+            self.assertLess(args.index(option), args.index("/extra-marker"))
+
+    def test_unticked_look_passes_none_of_its_options(self):
+        self.connect(PASSWORD, remember=False)
+        args = self.freerdp_args()
+        for option in self.LOOK:
+            self.assertNotIn(option, args)
+
+    def test_extra_arguments_placeholder_suggests_no_codec_option(self):
+        placeholder = self.window.extra_edit.placeholderText()
+        self.assertTrue(placeholder)
+        for option in ("/gfx", "/rfx", "/bpp", "/codec"):
+            self.assertNotIn(option, placeholder)
+
+    def test_launcher_never_passes_bpp_on_its_own(self):
+        for ticked in (False, True):
+            with self.subTest(look=ticked):
+                (self.bin / "freerdp_args").unlink(missing_ok=True)  # forget the previous launch
+                self.window.look_chk.setChecked(ticked)
+                self.window.follow_display_chk.setChecked(not ticked)
+                self.connect(PASSWORD, remember=False)
+                self.assertFalse([a for a in self.freerdp_args() if a.startswith("/bpp")])
 
 
 if __name__ == "__main__":

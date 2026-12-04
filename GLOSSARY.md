@@ -45,6 +45,11 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Avoid: "100" or "100 %" for it (the old spin box used 100 to mean this).
 - Resolved ambiguity: on a monitor at 150 % in Plasma, Follow display gives the session 150 %, not 100 %.
 
+## Low bandwidth look
+- Definition: the opt-in checkbox that passes `-menu-anims -aero -themes -window-drag` to FreeRDP, trading the Windows look for bandwidth on a slow link (#49); unticked when no choice has been saved, remembered across restarts.
+- Boundary: is FreeRDP command-line flags placed before the Extra arguments, not session overrides. The flags travel in `FREERDP_ARGS` beside `/scale-desktop:`, the other display choice passed as a flag, and never touch the source .rdp. It touches no codec.
+- Resolved ambiguity: unticked passes none of the four flags, rather than their `+` forms, so the source .rdp's own `disable themes`, `disable menu anims` and similar lines, and FreeRDP's own defaults, still apply.
+
 ## Saved password
 - Definition: a password the launcher stores in the Secret Service when "Remember password" is ticked, keyed by account `(domain, username)` lowercased (ADR-0004).
 - Boundary: belongs to an account, not to a host or a source .rdp; it is written only after the server accepts it and deleted when the server rejects it.
