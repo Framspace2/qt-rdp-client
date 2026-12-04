@@ -47,7 +47,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 
 ## Low bandwidth look
 - Definition: the opt-in checkbox that passes `-menu-anims -aero -themes -window-drag` to FreeRDP, trading the Windows look for bandwidth on a slow link (#49); unticked when no choice has been saved, remembered across restarts.
-- Boundary: is FreeRDP command-line flags placed before the Extra arguments, not session overrides, because the flags travel in `FREERDP_ARGS` like `/scale-desktop:` and never touch the source .rdp, and a session override would have to force a value either way; it touches no codec.
+- Boundary: is FreeRDP command-line flags placed before the Extra arguments, not session overrides. The flags travel in `FREERDP_ARGS` beside `/scale-desktop:`, the other display choice passed as a flag, and never touch the source .rdp. It touches no codec.
 - Resolved ambiguity: unticked passes none of the four flags, rather than their `+` forms, so the source .rdp's own `disable themes`, `disable menu anims` and similar lines, and FreeRDP's own defaults, still apply.
 
 ## Saved password
