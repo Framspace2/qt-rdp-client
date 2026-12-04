@@ -23,6 +23,7 @@ Other FreeRDP-based clients (Remmina `rco_on_connect`, KRDC `RdpSession::State::
 - A server that never sends Save Session Info (xrdp, some non-Windows hosts), or a session dropped before logon, never gets a password saved: the captain types it again. Raising FreeRDP's log level above INFO (in "Extra arguments") hides the line and has the same effect.
 - An account whose logged-on name differs from the typed one (a UPN whose prefix is not the account name) is not saved.
 - The rule depends on FreeRDP's log wording; a change there fails safe (nothing stored).
+- Storing at the Logon confirmation needs FreeRDP's stdout line-buffered: WLog writes INFO lines to stdout with `fprintf` and no flush, and on a pipe they arrive only when FreeRDP exits. The launcher therefore starts FreeRDP through `stdbuf -oL` (coreutils), which adds nothing secret to argv and leaves the connection unchanged; without `stdbuf` on `PATH` it starts FreeRDP directly and the store falls back to session end (#32). A pseudo-terminal (no `QProcess` support, binding-specific hooks) and `WLOG_APPENDER=FILE` (moves all FreeRDP output off the pipes) were rejected.
 - A user-set `WLOG_PREFIX` (or a FreeRDP change to the log prefix) stops the match and nothing is stored (fails safe).
 - Wallet operations run one at a time: a store waiting on an unanswered unlock prompt delays later lookups, and closing the window is refused (it minimizes and logs a line) until the write ends; a Connect whose lookup is still waiting behind that write is cancelled; the captain closes again afterwards.
 
