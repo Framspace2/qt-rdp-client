@@ -312,6 +312,20 @@ class FailureBoxSmokeTest(unittest.TestCase):
         self.assertTrue(w.process.waitForFinished(5000))
         self.assertTrue(w.failure_box.isHidden())
 
+    def test_147_log_note_matches_message_before_and_after_logon(self):
+        # #33: after a Logon confirmation the exit-147 NOTE uses the inline after-logon wording
+        for output, note in [(f"{DROP}\n", TLS_147),
+                             (f"{LOGON}\n{DROP}\n", "Session dropped after logon: the network connection was lost.")]:
+            with self.subTest(logged_on=LOGON in output):
+                w = self.window
+                w.log_view.clear()
+                w.digest.reset(("CONTOSO", "first.last"))
+                w.digest.feed(output, "stderr")
+                w._process_finished(147, launcher.QProcess.ExitStatus.NormalExit)
+                self.assertEqual(w.failure_label.text(), note)
+                notes = [line for line in w.log_view.toPlainText().splitlines() if line.startswith("NOTE:")]
+                self.assertEqual(notes, [f"NOTE: {note}"])
+
 
 class JournalEntryTest(unittest.TestCase):
     """ADR-0011: one attempt's outcome -> (syslog priority, line), markers only."""
@@ -358,6 +372,18 @@ class OpenJournalTest(unittest.TestCase):
         with mock.patch.object(launcher.syslog, "openlog") as openlog:
             launcher.open_journal()
         openlog.assert_called_once_with("rdp-launcher")
+
+    def test_main_opens_the_journal_before_the_application(self):
+        calls = mock.Mock()
+        with mock.patch.object(launcher, "open_journal", calls.open_journal), \
+                mock.patch.object(launcher, "QApplication", calls.QApplication), \
+                mock.patch.object(launcher, "RdpLauncher", calls.RdpLauncher), \
+                mock.patch.object(launcher.sys, "argv", ["rdp-launcher"]), \
+                mock.patch.object(launcher.sys, "exit", calls.exit):
+            launcher.main()
+        names = [name for name, *_ in calls.mock_calls]
+        self.assertEqual(names.count("open_journal"), 1, names)
+        self.assertLess(names.index("open_journal"), names.index("QApplication"))
 
 
 if __name__ == "__main__":

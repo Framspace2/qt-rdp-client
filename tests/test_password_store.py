@@ -313,10 +313,12 @@ class LauncherWindowTest(FakeToolsTest):
         self.assertTrue(wait_until(lambda: not w.passwords.running and not w._running()))
 
     def reopen(self, rdp_text: str | None = None):
-        """A new launcher window on the same (isolated) QSettings: a restart, on a source .rdp
-        with the given text when there is one."""
+        """A new launcher window on the same (isolated) QSettings: a restart, on the shared source
+        .rdp, or on a new .rdp of its own with the given text, so earlier windows keep their file."""
         rdp = self.bin / "source.rdp"
         if rdp_text is not None:
+            self.reopened = getattr(self, "reopened", 0) + 1
+            rdp = self.bin / f"reopen-{self.reopened}.rdp"
             rdp.write_text(rdp_text, encoding="utf-8")
         w = launcher.RdpLauncher(str(rdp))
         self.addCleanup(w.deleteLater)
@@ -781,6 +783,14 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.assertEqual(self.message(), launcher.BROKER_RECONNECT_FAILED + "\n"
                          "Server unreachable: check network, VPN, and host name.")
 
+    def test_series_message_keeps_an_errinfo_hint(self):
+        idle = ("[12:00:00:002] [1234:5678] [INFO][com.freerdp.core] - "
+                "[rdp_recv_set_error_info_data_pdu]: ERRINFO_IDLE_TIMEOUT (0x00000003)\n")
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((DROP_LINE, idle), "147"))
+        self.assertEqual(len(self.launches()), 4)
+        self.assertEqual(self.message(), launcher.BROKER_RECONNECT_FAILED + "\n"
+                         "The server ended the session after its idle time limit.")
+
     def test_each_logged_on_session_starts_a_new_series(self):
         drop = ((LOGON_LINE, DROP_LINE), "147")
         self.run_series(drop, ((), "141"), ((), "141"), drop, ((), "141"), ((LOGON_LINE,), "0"))
@@ -1142,12 +1152,14 @@ class LowBandwidthLookWindowTest(LauncherWindowTest):
 
     def test_ticked_look_passes_its_options_before_extra_arguments(self):
         self.window.look_chk.setChecked(True)
-        self.window.extra_edit.setText("/extra-marker")
+        self.window.extra_edit.setText("/extra-marker /extra-marker-2")
         self.connect(PASSWORD, remember=False)
         args = self.freerdp_args()
+        first_extra = args.index("/extra-marker")
+        self.assertEqual(args[first_extra + 1], "/extra-marker-2", args)
         for option in self.LOOK:
             self.assertEqual(args.count(option), 1, args)
-            self.assertLess(args.index(option), args.index("/extra-marker"))
+            self.assertLess(args.index(option), first_extra)
 
     def test_unticked_look_passes_none_of_its_options(self):
         self.connect(PASSWORD, remember=False)
