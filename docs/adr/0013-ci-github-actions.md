@@ -16,7 +16,7 @@ The only gate was the local pre-commit hook, which `git commit --no-verify` bypa
 - The weekly run catches an Arch update that breaks the launcher without any commit.
 
 Rejected:
-- Debian or Ubuntu runners: their Qt is several minor versions behind Arch, so CI would test a system no user runs.
+- Debian or Ubuntu runners: Ubuntu 24.04 has no PySide6 packages (the first CI run on #57 failed on them), and Debian stable ships an older Qt than Arch, so CI would test a system no user runs.
 - pip-installed bindings: break the no-pip convention and test wheels instead of the distribution packages.
 - A `cachyos/cachyos` job: not a Docker official image, only a `latest` tag, and the CPU level of its packages is unknown, so it could fail on runner hardware; for a Python script CachyOS's compiler optimisations do not change behaviour. Revisit if an Arch-versus-CachyOS difference ever shows up.
 - A pinned dated image tag: reproducible, but would stop testing what a rolling-release user has.
