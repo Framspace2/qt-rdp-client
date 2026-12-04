@@ -14,7 +14,7 @@ Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plu
 - Keep `-multitransport` in the FreeRDP arguments. (Why: with multitransport the RDS broker sends RDSTLS credentials that the target server rejects, and the user lands on the Windows login screen.)
 - Keep `authentication level` overridden to `i:2`. (Why: value 0 makes FreeRDP skip server certificate verification entirely.)
 - Pass `/auth-pkg-list:!kerberos,!u2u` to force NTLM, and launch FreeRDP with `KRB5_CONFIG=/dev/null`, `KRB5CCNAME` unset, and stdin closed. (Why: the list makes the Negotiate SSP skip both Kerberos entries, so no KDC traffic or extra bad-password events; the KRB5 environment alone does not disable Kerberos, so it stays only as a backstop if the list is not in effect, see ADR-0012; closed stdin makes any FreeRDP prompt fail fast instead of hanging the GUI.)
-- New failure explanations go into `EXIT_HINTS` / `LOG_HINTS` as hints. Hints explain failures and leave connection behavior unchanged. (Why: users can then act on a failure without reading the raw FreeRDP log.)
+- New failure explanations go in as hints: `EXIT_HINTS` for an exit code, `LOG_HINTS` for a marker in FreeRDP output, or a predicate on the Connect account and the attempt's outcome when no log line identifies the failure (the UPN hint; GLOSSARY *Hint*). Hints explain failures and leave connection behavior unchanged. (Why: users can then act on a failure without reading the raw FreeRDP log.)
 
 ## Shared background
 - Glossary: GLOSSARY.md

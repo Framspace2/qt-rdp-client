@@ -48,7 +48,9 @@ if [[ -d tests ]]; then
             continue
         fi
         tested+=("$binding")
-        QT_BINDING="$binding" QT_QPA_PLATFORM=offscreen PYTHONDONTWRITEBYTECODE=1 \
+        # QT_FORCE_STDERR_LOGGING: without it Qt sends its offscreen warnings to the system journal
+        # (158 lines per run measured at #45 closeout) instead of this terminal
+        QT_BINDING="$binding" QT_QPA_PLATFORM=offscreen QT_FORCE_STDERR_LOGGING=1 PYTHONDONTWRITEBYTECODE=1 \
             python3 -m unittest discover -s tests -q \
             || { echo "✗ unit tests failed on $binding" >&2; status=1; }
     done

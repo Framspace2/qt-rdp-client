@@ -22,7 +22,12 @@ It never carries the host, the account (domain or username), the FreeRDP argumen
 
 ## Consequences
 
-- A failure stays diagnosable after the launcher window is closed (`journalctl -t rdp-launcher`, tag fixed at delivery), without the journal recording where or as whom the user connected.
+- A failure stays diagnosable after the launcher window is closed (`journalctl -t rdp-launcher`), without the journal recording where or as whom the user connected.
 - The `/p:` masking rule needs no extension to the journal, because arguments never reach it.
 - Correlating a journal line with a specific host means reading the window's log pane during the session. This is the accepted price of the content rule.
 - Adding a field later (e.g. the host) is a new decision that amends this ADR, not a delivery detail.
+
+## As delivered (#50)
+
+- Tag: `rdp-launcher` (`APP_NAME`).
+- Format: `<outcome> errors=<names or -> hints=<markers>`, where the outcome is `exit=N`, `signal=N`, or `start=failed` (FreeRDP never ran, including a Broker reconnect whose preparation failed). `hints=` is last and runs to the end of the line, because a marker can contain spaces and commas. GLOSSARY *Journal line* holds the vocabulary.

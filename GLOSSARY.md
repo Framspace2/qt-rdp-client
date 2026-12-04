@@ -39,6 +39,17 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Boundary: a hint explains; it never changes connection behavior.
 - Resolved ambiguity: each log hint is shown at most once per connection attempt (`AttemptDigest`).
 
+## Journal line
+- Definition: the one line the launcher writes to the system journal (tag `rdp-launcher`) for each connection attempt, a Broker reconnect and a failed start included (ADR-0011, #50): the outcome (`exit=N`, `signal=N`, or `start=failed` when FreeRDP never ran), `errors=` (the `ERRCONNECT_*` / `ERRINFO_*` names, or `-`), then `hints=` (the markers of the Hints that fired).
+- Boundary: carries markers only, never the host, the account, the FreeRDP arguments, or a raw output line; those stay in the window's log pane.
+- Resolved ambiguity: `hints=` is always the last field and runs to the end of the line, because a marker can contain spaces and commas.
+- Avoid: "log" (that is the log pane, which closes with the window).
+
+## Extra arguments
+- Definition: the free-text field whose content is split with `shlex` and passed to FreeRDP after every argument the launcher builds, so a value typed there overrides the launcher's own flag for the same option.
+- Boundary: travels in `FREERDP_ARGS` like the rest, never on argv; the launcher never fills it in. Its placeholder suggests no `/gfx`, `/rfx`, `/bpp` or `/codec` option, because a plain `/gfx` or `/bpp` turns off FreeRDP's automatic H.264 enable (#49).
+- Resolved ambiguity: an `/auth-pkg-list:` typed here replaces the launcher's NTLM list (ADR-0012).
+
 ## Follow display
 - Definition: the scale setting that passes no `/scale-desktop`, so `sdl-freerdp3` gives each monitor the Windows scale of its Plasma scale; the default after #43 (map #36).
 - Boundary: is a per-monitor scale taken from Plasma; a fixed percentage forces one value onto every monitor.
