@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from support import launcher
@@ -19,6 +20,15 @@ SSL_ONLY = ("[10:00:00:001] [1:2] [WARN][com.freerdp.core.nego] - [nego_process_
 TLS_147 = "Connection dropped: unstable network or incompatible TLS."
 WEAK_CHANNEL = ("The target server only accepts standard RDP security (weak channel): "
                 "this can only be fixed on the server side.")
+REDIRECT = ("[10:00:00:002] [1:2] [INFO][com.freerdp.core.rdp] - "
+            "[rdp_redirection_apply_settings]: TargetNetAddresses[0]=10.0.0.5")
+OTHER_CONNECTION = ("[10:00:00:005] [1:2] [INFO][com.freerdp.core] - "
+                    "[rdp_recv_set_error_info_data_pdu]: ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION (0x00000005)")
+IDLE_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_IDLE_TIMEOUT (0x00000003)"
+LOGON_TIMEOUT = "[10:00:00:005] [1:2] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_LOGON_TIMEOUT (0x00000004)"
+EXIT_132 = "Authentication failed: check username, domain, and password; the log shows the reason."
+CRED_154 = ("Credentials rejected: check username, domain, and password. "
+            "Do not keep retrying, the account may get locked.")
 
 
 class FailureMessageTest(unittest.TestCase):
@@ -96,6 +106,70 @@ class FailureMessageTest(unittest.TestCase):
         self.assertEqual(launcher.failure_message(147, False, f"{SSL_ONLY}\n{DROP}\n"),
                          f"{TLS_147}\n{WEAK_CHANNEL}")
 
+    def test_errinfo_hints(self):
+        for line, hint in [
+            (OTHER_CONNECTION, "Another connection to the same account took over the session."),
+            (IDLE_TIMEOUT, "The server ended the session after its idle time limit."),
+            (LOGON_TIMEOUT, "The server ended the session at its session time limit."),
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(launcher.failure_message(131, False, f"{line}\n{ERR_1}\n"), hint)
+                self.assertEqual(launcher.failure_message(131, False, f"{line}\n{line}\n"), hint)
+
+    def test_upn_hint_needs_all_three_conditions(self):
+        upn = launcher.UPN_HINT
+        table = [
+            # exit, crashed, output, user, expected
+            (132, False, f"{REDIRECT}\n", "first.last@contoso.com",
+             f"{EXIT_132}\n{upn}"),
+            (154, False, f"{REDIRECT}\n", "first.last@contoso.com", f"{CRED_154}\n{upn}"),
+            (134, False, f"{REDIRECT}\n", "first.last@contoso.com", f"{CRED_154}\n{upn}"),
+            (159, False, f"{REDIRECT}\n", "first.last@contoso.com", f"{CRED_154}\n{upn}"),
+            (154, False, f"{REDIRECT}\n", "CONTOSO\\first.last", CRED_154),   # no @
+            (154, False, f"{REDIRECT}\n", "first.last", CRED_154),            # no @
+            (154, False, f"{INFO}\n", "first.last@contoso.com", CRED_154),    # no redirect
+            (131, False, f"{REDIRECT}\n", "first.last@contoso.com",
+             "Session failed (code 131): see the log"),                       # other exit code
+            (154, True, f"{REDIRECT}\n", "first.last@contoso.com",
+             "Session terminated by signal 154: see the log"),                # signal
+            (0, False, f"{REDIRECT}\n", "first.last@contoso.com", None),     # clean exit
+        ]
+        for code, crashed, output, user, expected in table:
+            with self.subTest(code=code, crashed=crashed, user=user, redirect=REDIRECT in output):
+                self.assertEqual(launcher.failure_message(code, crashed, output, user=user), expected)
+
+    def test_upn_hint_predicate(self):
+        upn = "first.last@contoso.com"
+        table = [
+            (132, False, f"{REDIRECT}\n", upn, True),
+            (154, False, f"{REDIRECT}\n", upn, True),
+            (134, False, f"{REDIRECT}\n", upn, True),
+            (159, False, f"{REDIRECT}\n", upn, True),
+            (154, False, f"{REDIRECT}\n", "CONTOSO\\first.last", False),
+            (154, False, f"{INFO}\n", upn, False),
+            (131, False, f"{REDIRECT}\n", upn, False),
+            (154, True, f"{REDIRECT}\n", upn, False),
+            (0, False, f"{REDIRECT}\n", upn, False),
+        ]
+        for code, crashed, output, user, expected in table:
+            with self.subTest(code=code, crashed=crashed, user=user, redirect=REDIRECT in output):
+                self.assertIs(launcher.upn_hint_fires(code, crashed, output, user), expected)
+        self.assertEqual(launcher.UPN_AFTER_REDIRECT, "UPN_AFTER_REDIRECT")
+
+    def test_upn_hint_wording_names_domain_user_and_domain_field(self):
+        message = launcher.failure_message(154, False, f"{REDIRECT}\n", user="a@contoso.com")
+        self.assertIn("DOMAIN\\user", message)
+        self.assertIn("Domain field", message)
+
+    def test_upn_hint_needs_the_account_argument(self):
+        self.assertEqual(launcher.failure_message(154, False, f"{REDIRECT}\n"), CRED_154)
+
+    def test_upn_hint_follows_the_log_hints(self):
+        self.assertEqual(
+            launcher.failure_message(132, False, f"{REDIRECT}\n{IDLE_TIMEOUT}\n", user="a@contoso.com"),
+            f"{EXIT_132}\nThe server ended the session after its idle time limit.\n"
+            f"{launcher.UPN_HINT}")
+
 
 class AttemptDigestTest(unittest.TestCase):
     def test_lines_split_across_reads_are_detected(self):
@@ -129,6 +203,11 @@ class AttemptDigestTest(unittest.TestCase):
         self.assertEqual(digest.finish(), [])
         self.assertEqual((digest.text(), digest.logon_confirmed), (f"{CERT_NEW}\n{ERR_2}", True))
         self.assertEqual(digest.finish(), [])
+
+    def test_broker_redirect_line_is_kept_for_the_failure_message(self):
+        digest = launcher.AttemptDigest()
+        digest.feed(f"{INFO}\n{REDIRECT}\n{REDIRECT}\n", "stdout")
+        self.assertEqual(digest.text(), REDIRECT)
 
     def test_marker_reported_once(self):
         digest = launcher.AttemptDigest()
@@ -205,6 +284,7 @@ class FailureBoxSmokeTest(unittest.TestCase):
 
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
+        launcher.syslog.syslog.reset_mock()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         rdp = Path(tmp.name) / "source.rdp"
@@ -231,6 +311,53 @@ class FailureBoxSmokeTest(unittest.TestCase):
         self.assertEqual((w.digest.text(), w.digest.finish(), w.digest.text()), ("", [], ""))
         self.assertTrue(w.process.waitForFinished(5000))
         self.assertTrue(w.failure_box.isHidden())
+
+
+class JournalEntryTest(unittest.TestCase):
+    """ADR-0011: one attempt's outcome -> (syslog priority, line), markers only."""
+
+    def test_table(self):
+        info, warning = launcher.syslog.LOG_INFO, launcher.syslog.LOG_WARNING
+        table = [
+            ((0, False, [], []), info, "exit=0 errors=- hints=[]"),
+            ((145, False, [], []), info, "exit=145 errors=- hints=[]"),
+            ((131, False, [], []), warning, "exit=131 errors=- hints=[]"),
+            ((9, True, [], []), warning, "signal=9 errors=- hints=[]"),
+            # A signal number equal to a clean code is still not a Clean exit
+            ((0, True, [], []), warning, "signal=0 errors=- hints=[]"),
+            ((None, False, [], []), warning, "start=failed errors=- hints=[]"),
+            # Markers can contain spaces and commas: hints= runs to the end of the line
+            ((132, False, [], ["No certificate stored, automatically accepting"]), warning,
+             'exit=132 errors=- hints=["No certificate stored, automatically accepting"]'),
+            ((132, False, ["ERRCONNECT_LOGON_FAILURE", "ERRINFO_IDLE_TIMEOUT"],
+              ["ERRINFO_IDLE_TIMEOUT", launcher.UPN_AFTER_REDIRECT]), warning,
+             'exit=132 errors=ERRCONNECT_LOGON_FAILURE,ERRINFO_IDLE_TIMEOUT '
+             'hints=["ERRINFO_IDLE_TIMEOUT","UPN_AFTER_REDIRECT"]'),
+        ]
+        for args, priority, line in table:
+            with self.subTest(args=args):
+                self.assertEqual(launcher.journal_entry(*args), (priority, line))
+
+    def test_digest_collects_error_names_from_full_output_in_first_appearance_order(self):
+        digest = launcher.AttemptDigest()
+        digest.feed("[ERROR][x] - ERRCONNECT_LOGON_FAILURE\n"
+                    "[INFO][x] - ERRINFO_RPC_INITIATED_DISCONNECT (0x1)\n"
+                    "[INFO][x] - ERRCONNECT_LOGON_FAILURE again\n"
+                    "[ERROR][x] - ERRCONNECT_CONNECT_CANCELLED\n", "stdout")
+        digest.feed("ERRINFO_IDLE_TIMEOUT", "stderr")
+        digest.finish()
+        self.assertEqual([*digest.error_names], [
+            "ERRCONNECT_LOGON_FAILURE", "ERRINFO_RPC_INITIATED_DISCONNECT",
+            "ERRCONNECT_CONNECT_CANCELLED", "ERRINFO_IDLE_TIMEOUT"])
+        digest.reset()
+        self.assertEqual([*digest.error_names], [])
+
+
+class OpenJournalTest(unittest.TestCase):
+    def test_tag_is_rdp_launcher(self):
+        with mock.patch.object(launcher.syslog, "openlog") as openlog:
+            launcher.open_journal()
+        openlog.assert_called_once_with("rdp-launcher")
 
 
 if __name__ == "__main__":

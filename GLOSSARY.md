@@ -19,7 +19,7 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: lifetime ends in `_cleanup`, on normal exit, signal, or failed start.
 
 ## Session overrides
-- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, FreeRDP auto-reconnect (off, ADR-0009), screen mode, clipboard, and drive/media redirection when disabled.
+- Definition: the .rdp keys the GUI imposes regardless of what the source .rdp says (`session_overrides`): authentication level, FreeRDP auto-reconnect (off, ADR-0009), screen mode, multiple monitors (`use multimon`), dynamic resolution (`dynamic resolution`), clipboard, and drive/media redirection when disabled.
 - Boundary: are .rdp keys, not FreeRDP command-line flags (those are built in `_build_args`).
 - Resolved ambiguity: when a source key and an override collide, the override wins and the source line is dropped.
 
@@ -35,9 +35,31 @@ One entry per term: definition, boundaries, one resolved ambiguity. Agents write
 - Resolved ambiguity: the Disconnect button reads "Stop" while a series waits; it, a manual Connect, or closing the window ends the series.
 
 ## Hint
-- Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`). A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
+- Definition: a user-facing explanation of a failed session, shown in an inline message above the log pane when the launcher window is restored; the message has no close button and clears on the next Connect (#7). Exit hints map FreeRDP exit codes (`EXIT_HINTS`); log hints map markers in FreeRDP output (`LOG_HINTS`); the UPN hint fires on the Connect account's form plus the attempt's outcome (a `user@domain` name, a broker redirect, a credentials exit; #36), because no log line identifies that failure. A failure with no hint shows `Session failed (code N)` plus the most relevant `ERROR` line in the same place; the log pane keeps the raw output.
 - Boundary: a hint explains; it never changes connection behavior.
 - Resolved ambiguity: each log hint is shown at most once per connection attempt (`AttemptDigest`).
+
+## Journal line
+- Definition: the one line the launcher writes to the system journal (tag `rdp-launcher`) for each connection attempt, a Broker reconnect and a failed start included (ADR-0011, #50): the outcome (`exit=N`, `signal=N`, or `start=failed` when FreeRDP never ran), `errors=` (the `ERRCONNECT_*` / `ERRINFO_*` names, or `-`), then `hints=` (the markers of the Hints that fired).
+- Boundary: carries markers only, never the host, the account, the FreeRDP arguments, or a raw output line; those stay in the window's log pane.
+- Resolved ambiguity: `hints=` is always the last field and runs to the end of the line, because a marker can contain spaces and commas.
+- Avoid: "log" (that is the log pane, which closes with the window).
+
+## Extra arguments
+- Definition: the free-text field whose content is split with `shlex` and passed to FreeRDP after every argument the launcher builds, so a value typed there overrides the launcher's own flag for the same option.
+- Boundary: travels in `FREERDP_ARGS` like the rest, never on argv; the launcher never fills it in. Its placeholder suggests no `/gfx`, `/rfx`, `/bpp` or `/codec` option, because a plain `/gfx` or `/bpp` turns off FreeRDP's automatic H.264 enable (#49).
+- Resolved ambiguity: an `/auth-pkg-list:` typed here replaces the launcher's NTLM list (ADR-0012).
+
+## Follow display
+- Definition: the scale setting that passes no `/scale-desktop`, so `sdl-freerdp3` gives each monitor the Windows scale of its Plasma scale; the default after #43 (map #36).
+- Boundary: is a per-monitor scale taken from Plasma; a fixed percentage forces one value onto every monitor.
+- Avoid: "100" or "100 %" for it (the old spin box used 100 to mean this).
+- Resolved ambiguity: on a monitor at 150 % in Plasma, Follow display gives the session 150 %, not 100 %.
+
+## Low bandwidth look
+- Definition: the opt-in checkbox that passes `-menu-anims -aero -themes -window-drag` to FreeRDP, trading the Windows look for bandwidth on a slow link (#49); unticked when no choice has been saved, remembered across restarts.
+- Boundary: is FreeRDP command-line flags placed before the Extra arguments, not session overrides. The flags travel in `FREERDP_ARGS` beside `/scale-desktop:`, the other display choice passed as a flag, and never touch the source .rdp. It touches no codec.
+- Resolved ambiguity: unticked passes none of the four flags, rather than their `+` forms, so the source .rdp's own `disable themes`, `disable menu anims` and similar lines, and FreeRDP's own defaults, still apply.
 
 ## Saved password
 - Definition: a password the launcher stores in the Secret Service when "Remember password" is ticked, keyed by account `(domain, username)` lowercased (ADR-0004).

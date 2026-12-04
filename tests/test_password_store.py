@@ -48,6 +48,8 @@ if sys.argv[1:] == ["--version"]:
     print("This is FreeRDP version 3.33.1")
     sys.exit(0)
 (here / "freerdp_args").write_text(os.environ.get("FREERDP_ARGS", ""))
+with open(here / "freerdp_krb5", "a") as log:
+    log.write(json.dumps({{k: os.environ.get(k) for k in ("KRB5_CONFIG", "KRB5CCNAME")}}) + "\\n")
 with open(here / "freerdp_launches", "a") as log:
     log.write(json.dumps(os.environ.get("FREERDP_ARGS", "")) + "\\n")
 output = json.loads((here / "freerdp_output").read_text())
@@ -91,6 +93,7 @@ class AccountKeyTest(unittest.TestCase):
             (("DOMAIN\\User", "OTHER"), ("domain", "user")),
             (("User@Domain.TLD", "OTHER"), ("", "user@domain.tld")),
             (("User@Domain.TLD", ""), ("", "user@domain.tld")),
+            (("first.last@contoso.com", "CONTOSO"), ("", "first.last@contoso.com")),
             (("First.Last", "CONTOSO"), ("contoso", "first.last")),
             (("First.Last", ""), ("", "first.last")),
             (("  First.Last ", " CONTOSO  "), ("contoso", "first.last")),
@@ -142,6 +145,7 @@ class FakeToolsTest(unittest.TestCase):
     def setUp(self):
         self.app = launcher.QApplication.instance() or launcher.QApplication([])
         # Settings persist in the shared XDG_CONFIG_HOME: start each test from none
+        launcher.syslog.syslog.reset_mock()
         settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
         settings.clear()
         settings.sync()
@@ -289,12 +293,12 @@ class LauncherWindowTest(FakeToolsTest):
         self.window.user_edit.setText("CONTOSO\\First.Last")
 
     def connect(self, password: str, remember: bool, freerdp_exit: str = "0", typed_midway: str = "",
-                output: tuple[str, ...] = ()):
-        """Connect and wait for the attempt to end; the fake FreeRDP writes the output chunks, and
+                output: tuple[str, ...] = (), window=None):
+        """Connect (the setUp window unless one is given) and wait for the attempt to end; the fake FreeRDP writes the output chunks, and
         typed_midway is typed into the password field while it runs, before it exits."""
         (self.bin / "freerdp_exit").write_text(freerdp_exit)
         (self.bin / "freerdp_output").write_text(json.dumps(list(output)))
-        w = self.window
+        w = window or self.window
         w.remember_chk.setChecked(remember)
         w.pass_edit.setText(password)
         hold = self.bin / "freerdp_hold"
@@ -308,8 +312,23 @@ class LauncherWindowTest(FakeToolsTest):
         # The session's end starts store/clear synchronously: both idle means the attempt is over
         self.assertTrue(wait_until(lambda: not w.passwords.running and not w._running()))
 
+    def reopen(self, rdp_text: str | None = None):
+        """A new launcher window on the same (isolated) QSettings: a restart, on a source .rdp
+        with the given text when there is one."""
+        rdp = self.bin / "source.rdp"
+        if rdp_text is not None:
+            rdp.write_text(rdp_text, encoding="utf-8")
+        w = launcher.RdpLauncher(str(rdp))
+        self.addCleanup(w.deleteLater)
+        return w
+
     def ops(self) -> list[str]:
         return [call["argv"][0] for call in self.calls()]
+
+    def freerdp_args(self) -> list[str]:
+        args = self.bin / "freerdp_args"
+        self.assertTrue(args.exists(), "FreeRDP was never started")
+        return args.read_text().split("\n")
 
     def freerdp_arg(self, prefix: str) -> str | None:
         args = self.bin / "freerdp_args"
@@ -566,12 +585,6 @@ class SavedPasswordFlagTest(LauncherWindowTest):
 
     PLACEHOLDER = "Saved password — leave empty to use it"
 
-    def reopen(self):
-        """A new launcher window on the same (isolated) QSettings: a restart."""
-        w = launcher.RdpLauncher(str(self.bin / "source.rdp"))
-        self.addCleanup(w.deleteLater)
-        return w
-
     def store_typed_password(self):
         self.connect(PASSWORD, remember=True, output=(LOGON_LINE,))
         self.assertEqual(self.ops(), ["store"])
@@ -695,6 +708,10 @@ class BrokerReconnectTest(LauncherWindowTest):
         log = self.bin / "freerdp_launches"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def krb5_envs(self) -> list[dict]:
+        log = self.bin / "freerdp_krb5"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
     def message(self) -> str | None:
         w = self.window
         return w.failure_label.text() if not w.failure_box.isHidden() else None
@@ -709,6 +726,24 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.assertIn("Reconnecting through the broker (1 of 3)", self.window.log_view.toPlainText())
         self.assertEqual(self.window.reconnect_attempts, 0)
         self.assert_password_never_on_argv_or_env(PASSWORD)
+
+    def test_every_launch_passes_auth_pkg_list_and_wm_class_before_extra_arguments(self):
+        self.window.extra_edit.setText("/extra-marker")
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        launches = self.launches()
+        self.assertEqual(len(launches), 2)
+        for args in launches:
+            lines = args.split("\n")
+            for own in ("/auth-pkg-list:!kerberos,!u2u", f"/wm-class:{launcher.APP_NAME}"):
+                self.assertEqual(lines.count(own), 1, lines)
+                self.assertLess(lines.index(own), lines.index("/extra-marker"))
+
+    def test_every_launch_keeps_the_krb5_backstop_environment(self):
+        patcher = mock.patch.dict(os.environ, {"KRB5CCNAME": "FILE:/tmp/ccache-from-the-user"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((LOGON_LINE,), "0"))
+        self.assertEqual(self.krb5_envs(), [{"KRB5_CONFIG": "/dev/null", "KRB5CCNAME": None}] * 2)
 
     def test_drop_before_logon_is_not_retried(self):
         self.run_series(((DROP_LINE,), "147"))
@@ -758,6 +793,18 @@ class BrokerReconnectTest(LauncherWindowTest):
                 (self.bin / "freerdp_launches").unlink(missing_ok=True)
                 self.run_series(((LOGON_LINE, DROP_LINE), "147"), ((), code), ((LOGON_LINE,), "0"))
                 self.assertEqual(len(self.launches()), 2)
+
+    def test_drop_after_logon_schedules_reconnect_with_or_without_errinfo(self):
+        other = ("[12:00:00:002] [1234:5678] [INFO][com.freerdp.core] - "
+                 "[rdp_recv_set_error_info_data_pdu]: ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION (0x00000005)\n")
+        for extra in ((), (other,)):
+            with self.subTest(errinfo=bool(extra)):
+                self.start_waiting_series(((LOGON_LINE, DROP_LINE) + extra, "147"))
+                self.assertIsNotNone(self.window.reconnect)
+                self.assertIn("(1 of 3)", self.message())
+                log = self.window.log_view.toPlainText()
+                self.assertEqual(log.count("NOTE: another connection to the same account"), len(extra))
+                self.window.disconnect_btn.click()
 
     def test_stop_during_the_wait_ends_the_series(self):
         w = self.window
@@ -846,6 +893,282 @@ class BrokerReconnectTest(LauncherWindowTest):
         self.fire_reconnect_now()
         self.assert_series_ended_after_one_launch()
         self.assertIn("Unable to start", self.window.log_view.toPlainText())
+
+
+
+class UsernameAndHintsWindowTest(LauncherWindowTest):
+    REDIRECT = ("[12:00:00:000] [1234:5678] [INFO][com.freerdp.core.rdp] - "
+                "[rdp_redirection_apply_settings]: TargetNetAddresses[0]=10.0.0.5\n")
+    IDLE = "[12:00:00:001] [1234:5678] [INFO][com.freerdp.core] - [rdp_recv_set_error_info_data_pdu]: ERRINFO_IDLE_TIMEOUT (0x00000003)\n"
+
+    def message(self) -> str | None:
+        w = self.window
+        return w.failure_label.text() if not w.failure_box.isHidden() else None
+
+    def test_username_placeholder_suggests_domain_user_without_at(self):
+        placeholder = self.window.user_edit.placeholderText()
+        self.assertIn("DOMAIN\\user", placeholder)
+        self.assertIn("bare user name", placeholder)
+        self.assertNotIn("@", placeholder)
+
+    def test_upn_reaches_freerdp_as_typed_and_keeps_account_identity(self):
+        w = self.window
+        w.user_edit.setText("first.last@contoso.com")
+        w.domain_edit.setText("CONTOSO")
+        self.connect(PASSWORD, remember=True, output=(self.REDIRECT,
+                     LOG_PREFIX + "Logon Info V2 [CONTOSO\\first.last [3]]\n"))
+        self.assertEqual(self.freerdp_arg("/u:"), "first.last@contoso.com")
+        self.assertIsNone(self.freerdp_arg("/d:"))
+        self.assertEqual(self.ops(), ["store"])  # the Logon confirmation matched the part before @
+
+    def test_upn_hint_shown_for_upn_after_redirect_and_credentials_exit(self):
+        self.window.user_edit.setText("first.last@contoso.com")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertTrue(self.message().endswith(launcher.UPN_HINT))
+        self.assertIn("DOMAIN\\user", self.message())
+        self.assertIn("Domain field", self.message())
+        self.window.user_edit.setText("CONTOSO\\first.last")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=(self.REDIRECT,))
+        self.assertNotIn(launcher.UPN_HINT, self.message())
+
+    def test_errinfo_hint_changes_no_saved_password_decision(self):
+        # Same exit code and output without the ERRINFO line gives the same wallet operations
+        for code, typed, output, expected in [
+            ("134", "", (), ["lookup", "clear"]),
+            ("0", PASSWORD, (LOGON_LINE,), ["store"]),
+        ]:
+            for extra in ((), (self.IDLE,)):
+                with self.subTest(code=code, errinfo=bool(extra)):
+                    (self.bin / "calls.jsonl").unlink(missing_ok=True)
+                    self.behave(lookup_stdout=SAVED)
+                    self.connect(typed, remember=True, freerdp_exit=code, output=output + extra)
+                    self.assertEqual(self.ops(), expected)
+                    if extra and code == "134":
+                        self.assertEqual(self.message().count("idle time limit"), 1)
+                        self.assertEqual(self.window.log_view.toPlainText().count("NOTE: the server ended the session after its idle time limit."), 1)
+
+
+class JournalWiringTest(LauncherWindowTest):
+    """ADR-0011: the real dialog writes one journal line per connection attempt."""
+
+    def setUp(self):
+        super().setUp()
+        self.window.reconnect_timer.setInterval(10)
+        self.journal = launcher.syslog.syslog
+
+    def lines(self) -> list[tuple[int, str]]:
+        return [call.args for call in self.journal.call_args_list]
+
+    def test_clean_exit_is_one_info_line(self):
+        self.connect(PASSWORD, remember=False, output=(LOGON_LINE,))
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_INFO, "exit=0 errors=- hints=[]")])
+
+    def test_failure_is_one_warning_line_with_errors_and_hints(self):
+        errinfo = LOG_PREFIX + "ERRINFO_IDLE_TIMEOUT (0x00000003)\n"
+        self.connect(PASSWORD, remember=False, freerdp_exit="131",
+                     output=(errinfo, "[ERROR][x] - ERRCONNECT_CONNECT_FAILED\n", errinfo))
+        self.assertEqual(self.lines(), [(
+            launcher.syslog.LOG_WARNING,
+            'exit=131 errors=ERRINFO_IDLE_TIMEOUT,ERRCONNECT_CONNECT_FAILED hints=["ERRINFO_IDLE_TIMEOUT"]')])
+
+    def test_signal_line(self):
+        self.connect(PASSWORD, remember=False, freerdp_exit="kill")
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "signal=9 errors=- hints=[]")])
+
+    def test_upn_hint_marker(self):
+        self.window.user_edit.setText("first.last@contoso.com")
+        self.connect(PASSWORD, remember=False, freerdp_exit="132",
+                     output=(UsernameAndHintsWindowTest.REDIRECT,))
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING,
+                                         'exit=132 errors=- hints=["UPN_AFTER_REDIRECT"]')])
+
+    def test_failed_start_is_one_warning_line(self):
+        self.window.freerdp = str(self.bin / "missing-freerdp")
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_is_one_warning_line(self):
+        w = self.window
+        w.pass_edit.setText(PASSWORD)
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            w._connect()
+        self.assertEqual(self.warnings, ["Unable to prepare the connection:\ngone"])
+        self.assertEqual(self.lines(), [(launcher.syslog.LOG_WARNING, "start=failed errors=- hints=[]")])
+
+    def test_failed_preparation_of_a_broker_reconnect_is_one_more_line(self):
+        w = self.window
+        (self.bin / "freerdp_runs").write_text(json.dumps([
+            {"output": [LOGON_LINE, DROP_LINE], "exit": "147"}]))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and w.reconnect_timer.isActive()))
+        with mock.patch.object(launcher, "write_session_rdp", side_effect=OSError("gone")):
+            self.assertTrue(wait_until(lambda: w.reconnect is None))
+        self.assertEqual([line for _, line in self.lines()],
+                         ["exit=147 errors=- hints=[]", "start=failed errors=- hints=[]"])
+
+    def test_each_broker_reconnect_attempt_has_its_own_line(self):
+        w = self.window
+        (self.bin / "freerdp_runs").write_text(json.dumps([
+            {"output": [LOGON_LINE, DROP_LINE], "exit": "147"},
+            {"output": [DROP_LINE], "exit": "147"},
+            {"output": [LOGON_LINE], "exit": "0"}]))
+        w.pass_edit.setText(PASSWORD)
+        w._connect()
+        self.assertTrue(wait_until(lambda: not w._running() and not w.reconnect_timer.isActive()
+                                   and w.reconnect is None))
+        self.assertEqual([line for _, line in self.lines()],
+                         ["exit=147 errors=- hints=[]", "exit=147 errors=- hints=[]",
+                          "exit=0 errors=- hints=[]"])
+        self.assertEqual([p for p, _ in self.lines()],
+                         [launcher.syslog.LOG_WARNING, launcher.syslog.LOG_WARNING, launcher.syslog.LOG_INFO])
+
+    def test_line_never_carries_host_account_password_or_arguments(self):
+        w = self.window
+        w.user_edit.setText("first.last@contoso.com")
+        w.domain_edit.setText("CONTOSO")
+        w.extra_edit.setText("/gfx:AVC444 /my-extra-flag")
+        output = (
+            "[ERROR][x] - ERRCONNECT_LOGON_FAILURE host.invalid first.last@contoso.com CONTOSO "
+            f"{PASSWORD} /p:{PASSWORD} /v:host.invalid /gfx:AVC444 /my-extra-flag FREERDP_ARGS\n",
+            UsernameAndHintsWindowTest.REDIRECT)
+        self.connect(PASSWORD, remember=False, freerdp_exit="132", output=output)
+        [(_, line)] = self.lines()
+        self.assertEqual(line, 'exit=132 errors=ERRCONNECT_LOGON_FAILURE hints=["UPN_AFTER_REDIRECT"]')
+        for secret in ("host.invalid", "first.last", "contoso", "CONTOSO", PASSWORD, "/p:", "/v:",
+                       "/gfx", "my-extra-flag", "FREERDP_ARGS", "10.0.0.5"):
+            self.assertNotIn(secret, line)
+
+
+class DisplayOptionsWindowTest(LauncherWindowTest):
+    """Follow display, all monitors and dynamic resolution (#48)."""
+
+    def test_follow_display_is_default_and_passes_no_scale_desktop(self):
+        w = self.window
+        self.assertTrue(w.follow_display_chk.isChecked())
+        self.assertFalse(w.scale_spin.isEnabled())
+        self.connect(PASSWORD, remember=False)
+        self.assertIsNone(self.freerdp_arg("/scale-desktop:"))
+
+    def test_fixed_scale_passes_scale_desktop_for_every_value_including_100(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        self.assertTrue(w.scale_spin.isEnabled())
+        self.assertEqual(w.scale_spin.minimum(), 100)
+        for value in (100, 150):
+            with self.subTest(value=value):
+                w.scale_spin.setValue(value)
+                self.connect(PASSWORD, remember=False)
+                self.assertEqual(self.freerdp_arg("/scale-desktop:"), str(value))
+
+    def test_choice_is_remembered_across_restarts(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        w.scale_spin.setValue(140)
+        self.connect(PASSWORD, remember=False)
+        again = self.reopen()
+        self.assertFalse(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 140)
+        self.assertTrue(again.scale_spin.isEnabled())
+
+    def test_scale_saved_by_earlier_version_does_not_untick_follow_display(self):
+        settings = launcher.QSettings(launcher.APP_NAME, launcher.APP_NAME)
+        settings.setValue("scale", 120)
+        settings.sync()
+        again = self.reopen()
+        self.assertTrue(again.follow_display_chk.isChecked())
+        self.assertEqual(again.scale_spin.value(), 120)
+        self.assertFalse(again.scale_spin.isEnabled())
+
+    def test_monitor_and_resolution_boxes_take_the_source_file_and_are_not_remembered(self):
+        on = self.reopen("full address:s:host.invalid\nuse multimon:i:1\ndynamic resolution:i:1\n")
+        self.assertTrue(on.multimon_chk.isChecked())
+        self.assertTrue(on.dynamic_chk.isChecked())
+        off = self.reopen("full address:s:host.invalid\nuse multimon:i:2\n")
+        self.assertFalse(off.multimon_chk.isChecked())
+        self.assertFalse(off.dynamic_chk.isChecked())
+        on.multimon_chk.setChecked(False)
+        on.user_edit.setText("CONTOSO\\First.Last")
+        self.connect(PASSWORD, remember=False, window=on)
+        again = self.reopen("full address:s:host.invalid\nuse multimon:i:1\n")
+        self.assertTrue(again.multimon_chk.isChecked())
+
+    def test_unticking_and_reticking_follow_display(self):
+        w = self.window
+        w.follow_display_chk.setChecked(False)
+        self.assertTrue(w.scale_spin.isEnabled())
+        w.follow_display_chk.setChecked(True)
+        self.assertFalse(w.scale_spin.isEnabled())
+        self.connect(PASSWORD, remember=False)
+        self.assertIsNone(self.freerdp_arg("/scale-desktop:"))
+
+    def test_dynamic_resolution_value_other_than_1_leaves_it_unticked(self):
+        w = self.reopen("full address:s:host.invalid\ndynamic resolution:i:2\n")
+        self.assertFalse(w.dynamic_chk.isChecked())
+
+    def test_dynamic_resolution_is_not_remembered(self):
+        on = self.reopen("full address:s:host.invalid\ndynamic resolution:i:1\n")
+        on.dynamic_chk.setChecked(False)
+        on.user_edit.setText("CONTOSO\\First.Last")
+        self.connect(PASSWORD, remember=False, window=on)
+        again = self.reopen("full address:s:host.invalid\ndynamic resolution:i:1\n")
+        self.assertTrue(again.dynamic_chk.isChecked())
+
+    def test_checkboxes_reach_the_session_overrides(self):
+        w = self.reopen()
+        w.multimon_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:1", "i:0"))
+        w.multimon_chk.setChecked(False)
+        w.dynamic_chk.setChecked(True)
+        overrides = w._session_overrides()
+        self.assertEqual((overrides["use multimon"], overrides["dynamic resolution"]), ("i:0", "i:1"))
+
+
+class LowBandwidthLookWindowTest(LauncherWindowTest):
+    """Low bandwidth look and the Extra arguments example (#49)."""
+
+    LOOK = ("-menu-anims", "-aero", "-themes", "-window-drag")
+
+    def test_look_is_unticked_by_default_and_remembered_across_restarts(self):
+        self.assertFalse(self.window.look_chk.isChecked())
+        self.assertEqual(self.window.look_chk.text(), "Low bandwidth look")
+        self.window.look_chk.setChecked(True)
+        self.connect(PASSWORD, remember=False)
+        self.assertTrue(self.reopen().look_chk.isChecked())
+        self.window.look_chk.setChecked(False)
+        self.connect(PASSWORD, remember=False)
+        self.assertFalse(self.reopen().look_chk.isChecked())
+
+    def test_ticked_look_passes_its_options_before_extra_arguments(self):
+        self.window.look_chk.setChecked(True)
+        self.window.extra_edit.setText("/extra-marker")
+        self.connect(PASSWORD, remember=False)
+        args = self.freerdp_args()
+        for option in self.LOOK:
+            self.assertEqual(args.count(option), 1, args)
+            self.assertLess(args.index(option), args.index("/extra-marker"))
+
+    def test_unticked_look_passes_none_of_its_options(self):
+        self.connect(PASSWORD, remember=False)
+        args = self.freerdp_args()
+        for option in self.LOOK:
+            self.assertNotIn(option, args)
+
+    def test_extra_arguments_placeholder_suggests_no_codec_option(self):
+        placeholder = self.window.extra_edit.placeholderText()
+        self.assertTrue(placeholder)
+        for option in ("/gfx", "/rfx", "/bpp", "/codec"):
+            self.assertNotIn(option, placeholder)
+
+    def test_launcher_never_passes_bpp_on_its_own(self):
+        for ticked in (False, True):
+            with self.subTest(look=ticked):
+                (self.bin / "freerdp_args").unlink(missing_ok=True)  # forget the previous launch
+                self.window.look_chk.setChecked(ticked)
+                self.window.follow_display_chk.setChecked(not ticked)
+                self.connect(PASSWORD, remember=False)
+                self.assertFalse([a for a in self.freerdp_args() if a.startswith("/bpp")])
 
 
 if __name__ == "__main__":

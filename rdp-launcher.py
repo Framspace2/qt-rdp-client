@@ -12,12 +12,14 @@ Usage:
     python3 rdp-launcher.py [file.rdp]
 """
 
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import syslog
 import tempfile
 from pathlib import Path
 from urllib.parse import quote
@@ -97,7 +99,20 @@ LOG_HINTS = {
         "\"HOST IDENTIFICATION\" warnings in the log are expected this time only.",
     "[CommandLineParseArgumentsA]: Failed at index":
         "FreeRDP could not parse an argument: check \"Extra arguments\".",
+    "ERRINFO_DISCONNECTED_BY_OTHER_CONNECTION":
+        "another connection to the same account took over the session.",
+    "ERRINFO_IDLE_TIMEOUT":
+        "the server ended the session after its idle time limit.",
+    "ERRINFO_LOGON_TIMEOUT":
+        "the server ended the session at its session time limit.",
 }
+BROKER_REDIRECT = "TargetNetAddresses"
+ERROR_NAME = re.compile(r"\bERR(?:CONNECT|INFO)_[A-Z0-9_]+")
+# UPN hint (#36): no log line identifies this failure, so failure_message adds it from the Connect
+# account, a broker redirect in the output, and the exit code.
+UPN_AFTER_REDIRECT = "UPN_AFTER_REDIRECT"
+UPN_HINT = ("The user name is a user@domain name, which the target server behind the broker "
+            "may not accept: use DOMAIN\\user, or the bare user name with the Domain field.")
 BROKER_RECONNECT_FAILED = (f"Connection lost: {BROKER_RECONNECT_ATTEMPTS} automatic reconnections "
                            "failed. Check network and VPN, then connect again.")
 # Logon confirmation (ADR-0008): client_common_save_session_info logs `Logon Info V1 [DOMAIN\user [id]]`
@@ -135,7 +150,8 @@ def parse_rdp_file(path: Path) -> dict[str, str]:
             for line in read_rdp_lines(path) if line.count(":") >= 2}
 
 
-def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bool) -> dict[str, str]:
+def session_overrides(*, fullscreen: bool, clipboard: bool, drives: bool, media: bool,
+                      multimon: bool, dynamic: bool) -> dict[str, str]:
     """Keys of the .rdp that the GUI imposes, whatever the file says."""
     overrides = {
         # With value 0 FreeRDP skips certificate verification entirely
@@ -145,6 +161,8 @@ def session_overrides(fullscreen: bool, clipboard: bool, drives: bool, media: bo
         "autoreconnection enabled": "i:0",
         "screen mode id": f"i:{2 if fullscreen else 1}",
         "redirectclipboard": f"i:{int(clipboard)}",
+        "use multimon": f"i:{int(multimon)}",
+        "dynamic resolution": f"i:{int(dynamic)}",
     }
     if not drives:
         overrides |= {"redirectdrives": "i:0", "drivestoredirect": "s:"}
@@ -173,7 +191,8 @@ def logon_confirmed(line: str, key: tuple[str, str]) -> bool:
 class AttemptDigest:
     """Bounded digest of one attempt's output, built from complete lines across reads.
 
-    Keeps the first line of each log-hint marker and the last [ERROR] line, and whether a Logon
+    Keeps the first line of each log-hint marker, the ERRCONNECT_*/ERRINFO_* names in first-seen
+    order (ADR-0011) and the last [ERROR] line, and whether a Logon
     confirmation for logon_key and a network drop were seen. FreeRDP writes INFO and below to
     stdout (block-buffered on a pipe) and WARN and above to stderr (unbuffered), so a stdout line
     can be cut at a flush with stderr lines in between: each channel keeps its partial trailing
@@ -191,7 +210,9 @@ class AttemptDigest:
         self.carry = dict.fromkeys(self.CHANNELS, "")
         self.hint_lines: dict[str, str] = {}
         self.last_error = ""
+        self.redirect_line = ""
         self.network_drop = False
+        self.error_names: dict[str, None] = {}
 
     def feed(self, chunk: str, channel: str) -> list[str]:
         """Add a read of one output channel (one of CHANNELS); returns the log-hint markers seen
@@ -210,26 +231,59 @@ class AttemptDigest:
         line = line.strip()
         new = [marker for marker in log_hint_markers(line) if marker not in self.hint_lines]
         self.hint_lines |= dict.fromkeys(new, line)
+        self.error_names |= dict.fromkeys(ERROR_NAME.findall(line))
         if "[ERROR]" in line:
             self.last_error = line
         if NETWORK_DROP in line:
             self.network_drop = True
+        if BROKER_REDIRECT in line and not self.redirect_line:
+            self.redirect_line = line
         if self.logon_key and logon_confirmed(line, self.logon_key):
             self.logon_confirmed = True
         return new
 
     def text(self) -> str:
-        return "\n".join(line for line in (*self.hint_lines.values(), self.last_error) if line)
+        return "\n".join(line for line in (*self.hint_lines.values(), self.redirect_line, self.last_error) if line)
+
+
+def upn_hint_fires(exit_code: int, crashed: bool, output: str, user: str) -> bool:
+    """True when the UPN hint (UPN_AFTER_REDIRECT) applies: a user@domain name, a broker redirect in
+    the output, and exit 132 or a credentials-rejected code."""
+    return ("@" in user and BROKER_REDIRECT in output and not crashed
+            and exit_code in (132, *CREDENTIALS_REJECTED))
+
+
+def journal_entry(exit_code: int | None, crashed: bool, errors: list[str],
+                  hints: list[str]) -> tuple[int, str]:
+    """(syslog priority, line) for one finished attempt (ADR-0011): markers only, never the host,
+    the account, arguments, environment or raw log lines. exit_code None: FreeRDP failed to start.
+    Info priority for a Clean exit, warning for anything else.
+
+    hints are the log-hint markers whose NOTE fired in the log pane during the attempt (not only
+    those in the inline message), plus UPN_AFTER_REDIRECT when upn_hint_fires; exit hints are
+    covered by the exit code. hints= is always the last field and runs to the end of the line,
+    because markers can contain spaces and commas, so a reader must not split it on spaces."""
+    if exit_code is None:
+        outcome = "start=failed"
+    else:
+        outcome = f"signal={exit_code}" if crashed else f"exit={exit_code}"
+    clean = not crashed and exit_code in CLEAN_EXITS
+    # hints= stays last and runs to the end of the line: markers can contain spaces and commas
+    line = (f"{outcome} errors={','.join(errors) or '-'} "
+            f"hints={json.dumps(hints, separators=(',', ':'))}")
+    return (syslog.LOG_INFO if clean else syslog.LOG_WARNING), line
 
 
 def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = False, *,
-                    logged_on: bool = False) -> str | None:
+                    logged_on: bool = False, user: str = "") -> str | None:
     """Inline message for a finished attempt (exit code or signal, its output); None if it did not
     fail. lost: the attempt ended a broker reconnect series that ran out of attempts (ADR-0009),
     which leads the message even after a clean exit. logged_on: the attempt had a Logon
     confirmation. After logon (lost or logged_on) the weak-channel note is left out, since it
     fires on successful sessions too, and exit 147 says the session dropped (logged_on) or
-    nothing beyond the lead (lost) instead of its startup hint; other hints are unchanged."""
+    nothing beyond the lead (lost) instead of its startup hint; other hints are unchanged.
+    user: the Connect account's username; with a broker redirect in the output and exit 132 or a
+    credentials-rejected code, a user@domain name adds the UPN hint last."""
     lead = [BROKER_RECONNECT_FAILED] if lost else []
     if not crashed and exit_code in CLEAN_EXITS:
         return "\n".join(lead) or None
@@ -242,6 +296,8 @@ def failure_message(exit_code: int, crashed: bool, output: str, lost: bool = Fal
     hints += [LOG_HINTS[marker] for marker in log_hint_markers(output)
               if not (after_logon and marker == "SSL_NOT_ALLOWED_BY_SERVER")]
     hints = [hint[0].upper() + hint[1:] for hint in hints]
+    if upn_hint_fires(exit_code, crashed, output, user):
+        hints.append(UPN_HINT)
     if hints or dropped:
         return "\n".join(lead + hints)
     what = f"Session terminated by signal {exit_code}" if crashed else f"Session failed (code {exit_code})"
@@ -454,7 +510,7 @@ class RdpLauncher(QDialog):
         self.host_label = QLabel("—")
         self.host_label.setStyleSheet("font-weight: bold;")
         self.user_edit = QLineEdit()
-        self.user_edit.setPlaceholderText("first.last  (or user@domain.com)")
+        self.user_edit.setPlaceholderText("DOMAIN\\user  (or a bare user name)")
         self.pass_edit = QLineEdit()
         self.pass_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.domain_edit = QLineEdit()
@@ -476,24 +532,30 @@ class RdpLauncher(QDialog):
         self.clipboard_chk = QCheckBox("Share clipboard")
         self.drives_chk = QCheckBox("Share drives and mounted media")
         self.media_chk = QCheckBox("Share microphone and webcam")
+        self.multimon_chk = QCheckBox("Use all monitors")
+        self.dynamic_chk = QCheckBox("Dynamic resolution")
+        self.look_chk = QCheckBox("Low bandwidth look")
         self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
-        for chk in (self.fullscreen_chk, self.clipboard_chk, self.drives_chk,
-                    self.media_chk, self.cert_chk):
+        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.look_chk,
+                    self.clipboard_chk, self.drives_chk, self.media_chk, self.cert_chk):
             opts_layout.addWidget(chk)
 
         scale_layout = QHBoxLayout()
+        self.follow_display_chk = QCheckBox("Follow display scale")
         self.scale_spin = QSpinBox()
         self.scale_spin.setRange(100, 500)
         self.scale_spin.setSingleStep(5)
         self.scale_spin.setSuffix(" %")
-        scale_layout.addWidget(QLabel("Desktop scale:"))
+        self.follow_display_chk.toggled.connect(self._sync_scale_enabled)
+        scale_layout.addWidget(self.follow_display_chk)
+        scale_layout.addWidget(QLabel("Fixed scale:"))
         scale_layout.addWidget(self.scale_spin)
         scale_layout.addStretch(1)
         opts_layout.addLayout(scale_layout)
 
         extra_layout = QHBoxLayout()
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("e.g. /gfx /kbd:layout:0x410")
+        self.extra_edit.setPlaceholderText("e.g. /kbd:layout:0x410")
         extra_layout.addWidget(QLabel("Extra arguments:"))
         extra_layout.addWidget(self.extra_edit, 1)
         opts_layout.addLayout(extra_layout)
@@ -540,13 +602,19 @@ class RdpLauncher(QDialog):
         layout.addWidget(self.log_view)
 
     # ------------------------------------------------------------- State
+    def _sync_scale_enabled(self):
+        self.scale_spin.setEnabled(not self.follow_display_chk.isChecked())
+
     def _restore_state(self, initial_file: str | None):
         s = self.settings
         self.user_edit.setText(s.value("last_user", ""))
         self.domain_edit.setText(s.value("last_domain", ""))
         self.scale_spin.setValue(s.value("scale", 120, type=int))
+        self.follow_display_chk.setChecked(s.value("follow_display", True, type=bool))
+        self._sync_scale_enabled()  # setChecked emits nothing when the value is unchanged
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
+        self.look_chk.setChecked(s.value("low_bandwidth_look", False, type=bool))
         self.remember_chk.setChecked(s.value("remember_password", False, type=bool))
         self.extra_edit.setText(s.value("extra_args", ""))
         last_file = initial_file or s.value("last_file", "")
@@ -594,6 +662,8 @@ class RdpLauncher(QDialog):
         # Initial state from the file; for drives and microphone the last saved choice wins
         s = self.settings
         self.fullscreen_chk.setChecked(p.get("screen mode id") == "2")
+        self.multimon_chk.setChecked(p.get("use multimon") == "1")
+        self.dynamic_chk.setChecked(p.get("dynamic resolution") == "1")
         self.drives_chk.setChecked(s.value(
             "share_drives",
             p.get("redirectdrives") == "1" or bool(p.get("drivestoredirect")), type=bool))
@@ -654,8 +724,10 @@ class RdpLauncher(QDialog):
         self._launch(*self.reconnect, typed=False)
 
     def _session_overrides(self) -> dict[str, str]:
-        return session_overrides(self.fullscreen_chk.isChecked(), self.clipboard_chk.isChecked(),
-                                 self.drives_chk.isChecked(), self.media_chk.isChecked())
+        return session_overrides(fullscreen=self.fullscreen_chk.isChecked(),
+                                 clipboard=self.clipboard_chk.isChecked(),
+                                 drives=self.drives_chk.isChecked(), media=self.media_chk.isChecked(),
+                                 multimon=self.multimon_chk.isChecked(), dynamic=self.dynamic_chk.isChecked())
 
     def _build_args(self, rdp: Path, user: str, domain: str, password: str) -> list[str]:
         args = [str(rdp), f"/u:{user}"]
@@ -671,9 +743,15 @@ class RdpLauncher(QDialog):
             # The connection dialog stays open ~15 s after an error, which delays every broker
             # reconnect; the launcher's inline message explains failures instead (ADR-0009)
             "-sdl-connection-dialog",
+            # Forces NTLM: Negotiate skips both Kerberos entries before libkrb5 is touched (ADR-0012)
+            "/auth-pkg-list:!kerberos,!u2u",
+            # The session window gets the launcher's app_id, so the desktop groups it with the launcher
+            f"/wm-class:{APP_NAME}",
         ]
-        if self.scale_spin.value() != 100:
+        if not self.follow_display_chk.isChecked():
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
+        if self.look_chk.isChecked():
+            args += ["-menu-anims", "-aero", "-themes", "-window-drag"]
         return args + shlex.split(self.extra_edit.text())
 
     def _connect(self):
@@ -744,6 +822,7 @@ class RdpLauncher(QDialog):
             args = self._build_args(self.session_rdp, user, domain, password)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "Error", f"Unable to prepare the connection:\n{exc}")
+            syslog.syslog(*journal_entry(None, False, [], []))  # a failed start (ADR-0011)
             self._end_reconnect()
             self._cleanup()
             return
@@ -753,8 +832,10 @@ class RdpLauncher(QDialog):
         s.setValue("last_user", user)
         s.setValue("last_domain", domain)
         s.setValue("scale", self.scale_spin.value())
+        s.setValue("follow_display", self.follow_display_chk.isChecked())
         s.setValue("clipboard", self.clipboard_chk.isChecked())
         s.setValue("cert_ignore", self.cert_chk.isChecked())
+        s.setValue("low_bandwidth_look", self.look_chk.isChecked())
         s.setValue("share_drives", self.drives_chk.isChecked())
         s.setValue("share_media", self.media_chk.isChecked())
         s.setValue("extra_args", self.extra_edit.text())
@@ -775,8 +856,8 @@ class RdpLauncher(QDialog):
         # Arguments via environment variable: they do not show up in `ps`
         env = QProcessEnvironment.systemEnvironment()
         env.insert("FREERDP_ARGS", "\n".join(args))
-        # Kerberos fails anyway (the realm would be the NetBIOS name): without a
-        # krb5 configuration the fallback to NTLM is immediate
+        # Backstop only: /auth-pkg-list forces NTLM (ADR-0012); this keeps Kerberos from a
+        # krb5 configuration or ccache if the list is ever not in effect
         env.insert("KRB5_CONFIG", "/dev/null")
         env.remove("KRB5CCNAME")
         self.process.setProcessEnvironment(env)
@@ -827,6 +908,11 @@ class RdpLauncher(QDialog):
             if key := self.session_key:
                 self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
             self.pass_edit.clear()
+        _, user, *_ = self.reconnect or (None, "")
+        hints = [*self.digest.hint_lines]
+        if upn_hint_fires(exit_code, crashed, self.digest.text(), user):
+            hints.append(UPN_AFTER_REDIRECT)
+        syslog.syslog(*journal_entry(exit_code, crashed, [*self.digest.error_names], hints))
         if self.digest.logon_confirmed:
             self.reconnect_attempts = 0  # the session was up: a later drop starts a new series
         lost = bool(self.reconnect) and network_lost(exit_code, crashed, self.digest,
@@ -836,7 +922,7 @@ class RdpLauncher(QDialog):
             self._schedule_reconnect()
             return
         message = failure_message(exit_code, crashed, self.digest.text(), lost,
-                                  logged_on=self.digest.logon_confirmed)
+                                  logged_on=self.digest.logon_confirmed, user=user)
         self._end_reconnect()
         if message:
             self._show_failure(message)
@@ -846,6 +932,7 @@ class RdpLauncher(QDialog):
     def _process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
             self._log(f"Unable to start {self.freerdp}: {self.process.errorString()}")
+            syslog.syslog(*journal_entry(None, False, [], []))
             self._end_reconnect()
             self._cleanup()
 
@@ -882,7 +969,13 @@ class RdpLauncher(QDialog):
         self.log_view.appendPlainText(message)
 
 
+def open_journal():
+    # APP_NAME is also the journal tag: `journalctl -t rdp-launcher`
+    syslog.openlog(APP_NAME)
+
+
 def main():
+    open_journal()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)
