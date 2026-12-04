@@ -1,0 +1,15 @@
+name: check
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install both Qt bindings
+        run: sudo apt-get update && sudo apt-get install -y python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pyqt6 libegl1 libxkbcommon0
+      - run: scripts/check.sh
+        env:
+          REQUIRE_BINDINGS: "1"

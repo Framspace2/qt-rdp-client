@@ -5,6 +5,7 @@
 # Run before finishing a change; the pre-commit hook runs it too.
 #
 # Usage: scripts/check.sh   (from anywhere inside the repository)
+# REQUIRE_BINDINGS=1 (set by CI) turns a missing binding into a failure instead of a skip.
 
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
@@ -45,6 +46,7 @@ if [[ -d tests ]]; then
     for binding in PySide6 PyQt6; do
         if ! python3 -c "import $binding.QtCore" 2>/dev/null; then
             echo "· $binding not installed: unit tests not run on it"
+            [[ -z "${REQUIRE_BINDINGS:-}" ]] || status=1
             continue
         fi
         tested+=("$binding")
