@@ -18,6 +18,7 @@ jobs:
       - run: pacman -Syu --noconfirm --needed git python pyside6 python-pyqt6
       - uses: actions/checkout@v5
       - run: pacman -Q python qt6-base pyside6 python-pyqt6
-      - run: scripts/check.sh
+      # checkout marks the workspace safe only in a temporary HOME; the container runs as another owner
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE" && scripts/check.sh
         env:
           REQUIRE_BINDINGS: "1"
