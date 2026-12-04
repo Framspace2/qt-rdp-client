@@ -1,6 +1,6 @@
 # ADR-0011: One journal line per connection attempt, markers only
 
-- Status: accepted
+- Status: accepted (implemented in #50)
 - Date: 2026-11-29
 - Decision ticket: [#43](https://github.com/Framspace2/qt-rdp-client/issues/43), on navigator map [#36](https://github.com/Framspace2/qt-rdp-client/issues/36), from the inventory in [#42](https://github.com/Framspace2/qt-rdp-client/issues/42) (idea 12)
 - Related: CLAUDE.md principle "the password never appears on a command line"; glossary *Hint*

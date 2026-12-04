@@ -1,6 +1,6 @@
 # ADR-0012: `/auth-pkg-list:!kerberos,!u2u` forces NTLM; the KRB5 environment stays as a backstop
 
-- Status: accepted
+- Status: accepted (implemented in #46)
 - Date: 2026-11-29
 - Decision ticket: [#44](https://github.com/Framspace2/qt-rdp-client/issues/44), on navigator map [#36](https://github.com/Framspace2/qt-rdp-client/issues/36), from the ruling in [#43](https://github.com/Framspace2/qt-rdp-client/issues/43) (idea 2)
 - Related: CLAUDE.md principle "Launch FreeRDP with `KRB5_CONFIG=/dev/null`, `KRB5CCNAME` unset, and stdin closed"; ADR-0004 (lockout)
