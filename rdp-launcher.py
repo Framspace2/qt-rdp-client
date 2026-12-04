@@ -910,7 +910,9 @@ class RdpLauncher(QDialog):
         crashed = status != QProcess.ExitStatus.NormalExit
         if not crashed:
             self._log(f"Session ended (code {exit_code}).")
-            if hint := EXIT_HINTS.get(exit_code):
+            if exit_code == 147 and self.digest.logon_confirmed:
+                self._log(f"NOTE: {DROPPED_AFTER_LOGON}")
+            elif hint := EXIT_HINTS.get(exit_code):
                 self._log(f"NOTE: {hint}")
         else:
             self._log(f"FreeRDP terminated by signal {exit_code}.")
