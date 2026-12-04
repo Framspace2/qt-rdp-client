@@ -534,9 +534,10 @@ class RdpLauncher(QDialog):
         self.media_chk = QCheckBox("Share microphone and webcam")
         self.multimon_chk = QCheckBox("Use all monitors")
         self.dynamic_chk = QCheckBox("Dynamic resolution")
+        self.look_chk = QCheckBox("Low bandwidth look")
         self.cert_chk = QCheckBox("Ignore the server certificate (not recommended)")
-        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.clipboard_chk,
-                    self.drives_chk, self.media_chk, self.cert_chk):
+        for chk in (self.fullscreen_chk, self.multimon_chk, self.dynamic_chk, self.look_chk,
+                    self.clipboard_chk, self.drives_chk, self.media_chk, self.cert_chk):
             opts_layout.addWidget(chk)
 
         scale_layout = QHBoxLayout()
@@ -554,7 +555,7 @@ class RdpLauncher(QDialog):
 
         extra_layout = QHBoxLayout()
         self.extra_edit = QLineEdit()
-        self.extra_edit.setPlaceholderText("e.g. /gfx /kbd:layout:0x410")
+        self.extra_edit.setPlaceholderText("e.g. /kbd:layout:0x410")
         extra_layout.addWidget(QLabel("Extra arguments:"))
         extra_layout.addWidget(self.extra_edit, 1)
         opts_layout.addLayout(extra_layout)
@@ -613,6 +614,7 @@ class RdpLauncher(QDialog):
         self._sync_scale_enabled()  # setChecked emits nothing when the value is unchanged
         self.clipboard_chk.setChecked(s.value("clipboard", True, type=bool))
         self.cert_chk.setChecked(s.value("cert_ignore", False, type=bool))
+        self.look_chk.setChecked(s.value("low_bandwidth_look", False, type=bool))
         self.remember_chk.setChecked(s.value("remember_password", False, type=bool))
         self.extra_edit.setText(s.value("extra_args", ""))
         last_file = initial_file or s.value("last_file", "")
@@ -748,6 +750,8 @@ class RdpLauncher(QDialog):
         ]
         if not self.follow_display_chk.isChecked():
             args.append(f"/scale-desktop:{self.scale_spin.value()}")
+        if self.look_chk.isChecked():
+            args += ["-menu-anims", "-aero", "-themes", "-window-drag"]
         return args + shlex.split(self.extra_edit.text())
 
     def _connect(self):
@@ -831,6 +835,7 @@ class RdpLauncher(QDialog):
         s.setValue("follow_display", self.follow_display_chk.isChecked())
         s.setValue("clipboard", self.clipboard_chk.isChecked())
         s.setValue("cert_ignore", self.cert_chk.isChecked())
+        s.setValue("low_bandwidth_look", self.look_chk.isChecked())
         s.setValue("share_drives", self.drives_chk.isChecked())
         s.setValue("share_media", self.media_chk.isChecked())
         s.setValue("extra_args", self.extra_edit.text())
