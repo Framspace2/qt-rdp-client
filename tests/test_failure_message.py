@@ -312,6 +312,20 @@ class FailureBoxSmokeTest(unittest.TestCase):
         self.assertTrue(w.process.waitForFinished(5000))
         self.assertTrue(w.failure_box.isHidden())
 
+    def test_147_log_note_matches_message_before_and_after_logon(self):
+        # #33: after a Logon confirmation the exit-147 NOTE uses the inline after-logon wording
+        for output, note in [(f"{DROP}\n", TLS_147),
+                             (f"{LOGON}\n{DROP}\n", "Session dropped after logon: the network connection was lost.")]:
+            with self.subTest(logged_on=LOGON in output):
+                w = self.window
+                w.log_view.clear()
+                w.digest.reset(("CONTOSO", "first.last"))
+                w.digest.feed(output, "stderr")
+                w._process_finished(147, launcher.QProcess.ExitStatus.NormalExit)
+                self.assertEqual(w.failure_label.text(), note)
+                notes = [line for line in w.log_view.toPlainText().splitlines() if line.startswith("NOTE:")]
+                self.assertEqual(notes, [f"NOTE: {note}"])
+
 
 class JournalEntryTest(unittest.TestCase):
     """ADR-0011: one attempt's outcome -> (syslog priority, line), markers only."""
