@@ -23,6 +23,7 @@ Qt GUI (`rdp-launcher.py`) that launches FreeRDP 3 sessions from .rdp files, plu
 
 ## Tools and guardrails
 - `scripts/check.sh` — repository checks: Python and shell syntax of every tracked or new script, then the `tests/` suite once per installed Qt binding; a binding it skips is named as "not installed" in its output. Extend it when a linter arrives, so the commit gate picks it up.
+- `.github/workflows/check.yml` — GitHub Actions runs `scripts/check.sh` with `REQUIRE_BINDINGS=1` in an Arch Linux container on every pull request, push to `main`, and weekly, so a missing Qt binding fails the run instead of being skipped and an Arch update that breaks the launcher shows up without a commit (ADR-0013). Not enforced for merge: branch protection is unavailable on this plan.
 - `scripts/git-hooks/pre-commit` — runs `scripts/check.sh` on every commit. Each clone enables it once with `git config core.hooksPath scripts/git-hooks`; `git commit --no-verify` bypasses it deliberately.
 - `scripts/confirm-destructive-git.py` — Claude Code `PreToolUse` hook registered in `.claude/settings.json`: `git push` (including force), `git reset --hard`, `git clean`, and `git branch -d/-D` require explicit human approval. (Why: these lose work or publish history and cannot be undone by the agent.) To disable it, remove the entry from `.claude/settings.json`.
 
