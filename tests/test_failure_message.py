@@ -359,6 +359,18 @@ class OpenJournalTest(unittest.TestCase):
             launcher.open_journal()
         openlog.assert_called_once_with("rdp-launcher")
 
+    def test_main_opens_the_journal_before_the_application(self):
+        calls = mock.Mock()
+        with mock.patch.object(launcher, "open_journal", calls.open_journal), \
+                mock.patch.object(launcher, "QApplication", calls.QApplication), \
+                mock.patch.object(launcher, "RdpLauncher", calls.RdpLauncher), \
+                mock.patch.object(launcher.sys, "argv", ["rdp-launcher"]), \
+                mock.patch.object(launcher.sys, "exit", calls.exit):
+            launcher.main()
+        names = [name for name, *_ in calls.mock_calls]
+        self.assertEqual(names.count("open_journal"), 1, names)
+        self.assertLess(names.index("open_journal"), names.index("QApplication"))
+
 
 if __name__ == "__main__":
     unittest.main()

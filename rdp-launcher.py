@@ -22,6 +22,7 @@ import sys
 import syslog
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote
 
 try:
@@ -445,6 +446,15 @@ def write_session_rdp(source: Path, overrides: dict[str, str]) -> Path:
     return Path(name)
 
 
+class BrokerReconnect(NamedTuple):
+    """What a broker reconnect relaunches: the attempt's Connect captures, kept for the series."""
+    rdp_file: Path
+    user: str
+    domain: str
+    key: tuple[str, str] | None
+    password: str
+
+
 class RdpLauncher(QDialog):
     def __init__(self, initial_file: str | None = None):
         super().__init__()
@@ -466,7 +476,7 @@ class RdpLauncher(QDialog):
         self.launch_cancelled = False  # a close was refused while a lookup may be pending: do not launch
         # Broker reconnect (ADR-0009): what Connect launched, password included, kept until the
         # series ends; the attempts made in the current series; the wait before the next one
-        self.reconnect: tuple[Path, str, str, tuple[str, str] | None, str] | None = None
+        self.reconnect: BrokerReconnect | None = None
         self.reconnect_attempts = 0
         self.reconnect_timer = QTimer(self)
         self.reconnect_timer.setSingleShot(True)
@@ -721,7 +731,8 @@ class RdpLauncher(QDialog):
     def _reconnect(self):
         # Every path that drops self.reconnect also stops the timer, and the timer starts only
         # after the attempt finished
-        self._launch(*self.reconnect, typed=False)
+        r = self.reconnect
+        self._launch(r.rdp_file, r.user, r.domain, r.key, r.password, typed=False)
 
     def _session_overrides(self) -> dict[str, str]:
         return session_overrides(fullscreen=self.fullscreen_chk.isChecked(),
@@ -841,7 +852,7 @@ class RdpLauncher(QDialog):
         s.setValue("extra_args", self.extra_edit.text())
         s.setValue("remember_password", self.remember_chk.isChecked())
         self.session_key = key
-        self.reconnect = (rdp_file, user, domain, key, password)
+        self.reconnect = BrokerReconnect(rdp_file, user, domain, key, password)
         # A password that came from the wallet is not written back
         self.session_password = password if typed and key else None
 
@@ -908,7 +919,7 @@ class RdpLauncher(QDialog):
             if key := self.session_key:
                 self.passwords.clear(key, lambda: self._set_saved_flag(key, False))
             self.pass_edit.clear()
-        _, user, *_ = self.reconnect or (None, "")
+        user = self.reconnect.user if self.reconnect else ""
         hints = [*self.digest.hint_lines]
         if upn_hint_fires(exit_code, crashed, self.digest.text(), user):
             hints.append(UPN_AFTER_REDIRECT)
