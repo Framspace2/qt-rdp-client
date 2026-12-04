@@ -3,13 +3,21 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 4 * * 1"  # weekly: Arch is rolling, an update can break the launcher without a commit
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   check:
     runs-on: ubuntu-24.04
+    container: archlinux:latest  # same package versions as CachyOS, the target
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: Install both Qt bindings
-        run: sudo apt-get update && sudo apt-get install -y python3-pyside6.qtcore python3-pyside6.qtgui python3-pyside6.qtwidgets python3-pyqt6 libegl1 libxkbcommon0
+      # git before checkout: without it checkout downloads a tree with no .git and check.sh fails
+      - run: pacman -Syu --noconfirm --needed git python pyside6 python-pyqt6
+      - uses: actions/checkout@v5
+      - run: pacman -Q python qt6-base pyside6 python-pyqt6
       - run: scripts/check.sh
         env:
           REQUIRE_BINDINGS: "1"
