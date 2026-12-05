@@ -41,7 +41,7 @@ sys.exit(behavior.get("exit", 0))
 # it by a signal). When freerdp_runs holds a JSON list of {"output": [...], "exit": "N"}, each
 # launch takes the next entry instead (the last one repeats)
 FAKE_FREERDP = f"""#!{sys.executable}
-import json, os, signal, sys, time
+import json, os, select, signal, sys, time
 from pathlib import Path
 here = Path(__file__).resolve().parent
 if sys.argv[1:] == ["--version"]:
@@ -52,6 +52,9 @@ with open(here / "freerdp_krb5", "a") as log:
     log.write(json.dumps({{k: os.environ.get(k) for k in ("KRB5_CONFIG", "KRB5CCNAME")}}) + "\\n")
 with open(here / "freerdp_launches", "a") as log:
     log.write(json.dumps(os.environ.get("FREERDP_ARGS", "")) + "\\n")
+# A closed stdin reads EOF at once; an open one times out
+ready = select.select([sys.stdin], [], [], 2)[0]
+(here / "freerdp_stdin").write_text("eof" if ready and not sys.stdin.read(1) else "open")
 output = json.loads((here / "freerdp_output").read_text())
 code = (here / "freerdp_exit").read_text().strip()
 if (here / "freerdp_runs").exists():
@@ -326,6 +329,10 @@ class LauncherWindowTest(FakeToolsTest):
 
     def ops(self) -> list[str]:
         return [call["argv"][0] for call in self.calls()]
+
+    def krb5_envs(self) -> list[dict]:
+        log = self.bin / "freerdp_krb5"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def freerdp_args(self) -> list[str]:
         args = self.bin / "freerdp_args"
@@ -708,10 +715,6 @@ class BrokerReconnectTest(LauncherWindowTest):
 
     def launches(self) -> list[str]:
         log = self.bin / "freerdp_launches"
-        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-
-    def krb5_envs(self) -> list[dict]:
-        log = self.bin / "freerdp_krb5"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def message(self) -> str | None:
@@ -1181,6 +1184,32 @@ class LowBandwidthLookWindowTest(LauncherWindowTest):
                 self.window.follow_display_chk.setChecked(not ticked)
                 self.connect(PASSWORD, remember=False)
                 self.assertFalse([a for a in self.freerdp_args() if a.startswith("/bpp")])
+
+
+class LaunchPrinciplesTest(LauncherWindowTest):
+    """CLAUDE.md architecture principles that a refactor could otherwise drop silently (#34)."""
+
+    def test_logged_arguments_mask_the_password(self):
+        self.connect(PASSWORD, remember=False)
+        log = self.window.log_view.toPlainText()
+        self.assertIn(f"/p:{PASSWORD}", self.freerdp_args())
+        args_lines = [line for line in log.splitlines() if "args: " in line]
+        self.assertEqual(len(args_lines), 1, log)
+        self.assertIn("/p:********", args_lines[0])
+        self.assertNotIn(PASSWORD, log)
+
+    def test_arguments_keep_multitransport_off(self):
+        self.connect(PASSWORD, remember=False)
+        self.assertIn("-multitransport", self.freerdp_args())
+
+    def test_freerdp_gets_no_kerberos_environment_and_a_closed_stdin(self):
+        patcher = mock.patch.dict(os.environ, {"KRB5_CONFIG": "/etc/krb5.conf",
+                                               "KRB5CCNAME": "FILE:/tmp/ccache-from-the-user"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.connect(PASSWORD, remember=False)
+        self.assertEqual(self.krb5_envs(), [{"KRB5_CONFIG": "/dev/null", "KRB5CCNAME": None}])
+        self.assertEqual((self.bin / "freerdp_stdin").read_text(), "eof")
 
 
 if __name__ == "__main__":
